@@ -101,7 +101,7 @@ abstract contract BatchSwapFixture is Test {
                 amount0Min: 0,
                 amount1Min: 0,
                 recipient: address(this),
-                deadline: block.timestamp
+                deadline: vm.getBlockTimestamp()
             })
         );
 
@@ -292,7 +292,7 @@ abstract contract BatchSwapFixture is Test {
     /// @dev `swap` running `legs`, called by `who`
     function _swapAs(address who, SwapCalldata.Leg[] memory legs) internal returns (uint256[] memory) {
         vm.prank(who);
-        return proxy.swap(SwapCalldata.encode(block.timestamp, legs));
+        return proxy.swap(SwapCalldata.encode(vm.getBlockTimestamp(), legs));
     }
 
     /// @dev One of the four swap kinds, on a random pool, direction and size. Sizes stay well inside

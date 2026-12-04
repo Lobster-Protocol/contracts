@@ -268,7 +268,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         for (uint256 i = 0; i < 2; i++) {
             bool zeroForOne = i == 0;
             proxy.swap{value: zeroForOne && ProxyCurrency.unwrap(key.currency0) == ETH ? 5e18 : 0}(
-                SwapCalldata.encode(block.timestamp, _batch(_v4In(key, zeroForOne, 5e18, 0)))
+                SwapCalldata.encode(vm.getBlockTimestamp(), _batch(_v4In(key, zeroForOne, 5e18, 0)))
             );
         }
         vm.stopPrank();
@@ -320,7 +320,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         vm.deal(address(a.safe), 100 ether);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.NotEnoughEthSent.selector);
-        liq.modifyLiquidityV4{value: 1 wei}(_ops(_op(nativeKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4{value: 1 wei}(_ops(_op(nativeKey, 10e18)), vm.getBlockTimestamp());
     }
 
     function test_remove_erc20_and_native() public {
@@ -573,7 +573,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         // A's executor calling the proxy itself: it is not a vault, nothing is configured for it
         vm.prank(a.executor);
         vm.expectRevert(IProxyErrors.V4RolesNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), vm.getBlockTimestamp());
 
         // A's executor on B's modifier: not a module there, let alone a member
         vm.prank(a.executor);
@@ -626,7 +626,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
 
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.V4RolesNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
 
         // a modifier whose avatar and target differ is refused
         cRoles.setTarget(attacker);
@@ -644,19 +644,19 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         cRoles.setAvatar(attacker);
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.RolesModifierNotTheVaults.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
         cRoles.setAvatar(address(c));
         cRoles.setTarget(attacker);
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.RolesModifierNotTheVaults.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
 
         // Cleared
         vm.prank(address(c));
         liq.setV4Roles(address(0), bytes32(0));
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.V4RolesNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
     }
 
     /// @notice The proxy's role allows nothing beyond the two PoolManager calls, and `take` only to the
@@ -797,12 +797,12 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.TransactionTooOld.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), block.timestamp - 1);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), vm.getBlockTimestamp() - 1);
 
         // An exit only needs a deadline of now, and no registration
         _deregister(a, cleanKey);
         vm.prank(address(a.safe));
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), vm.getBlockTimestamp());
         assertEq(_liquidity(address(a.safe), cleanKey), 0);
     }
 
@@ -1194,7 +1194,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         _setBand(a, cleanKey, 0, 0);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceBandNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
     }
 
     function test_add_outsideBand_reverts() public {
@@ -1203,12 +1203,12 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         _setBand(a, cleanKey, tick + 1, tick + 100);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
 
         _setBand(a, cleanKey, tick - 100, tick - 1);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
     }
 
     function test_add_bandEdgesAreInclusive() public {
@@ -1263,7 +1263,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
 
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
 
         _setBand(a, cleanKey, moved - 100, moved + 100);
         _asVault(a, _ops(_op(cleanKey, 10e18)));
