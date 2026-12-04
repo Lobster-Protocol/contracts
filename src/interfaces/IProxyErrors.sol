@@ -39,7 +39,7 @@ interface IProxyErrors {
     /// when removing V4 liquidity or collecting fees
     error TooLittleReceived();
     /// @notice A swap consumed more than `amountIn` or `amountInMaximum`, or adding V4 liquidity would
-    /// cost more than `amount0Limit` / `amount1Limit`
+    /// deposit more than `amount0Limit` / `amount1Limit` into the position
     error TooMuchRequested();
     /// @notice `mint` deposited less than `amount0Min` / `amount1Min`
     error PriceSlippageCheck();
@@ -65,6 +65,17 @@ interface IProxyErrors {
     error FundsLeftInProxy();
     /// @notice A HELD leg found nothing parked to spend, or its SHARE of what is parked rounds to nothing
     error NothingHeld();
+    /// @notice A swap call looped (a leg's output is a token an earlier leg spent) and left the caller
+    /// with less of some token than it paid in. A loop is allowed only when it loses nothing, as an
+    /// arbitrage does. Only for a caller that left the check on (`setLoopCheck`, on by default).
+    error LossyLoop();
+
+    // --- Cooldowns
+    /// @notice A `swap` call before the caller's swap cooldown has run out. A call that loops does not
+    /// wait while the caller keeps the loss check on.
+    error SwapCooldownActive();
+    /// @notice Adding liquidity before the caller's add cooldown has run out
+    error AddCooldownActive();
 
     // --- V4 liquidity
     /// @notice The caller has not configured its Roles modifier with `setV4Roles`

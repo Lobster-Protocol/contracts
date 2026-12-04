@@ -28,9 +28,13 @@ import {IProxyErrors} from "../src/interfaces/IProxyErrors.sol";
 /// @notice LobsterProxy's V4 legs, alone (one-leg `swap` calls) and in multi-leg calls, against a
 /// real V3 factory and a real V4 PoolManager. The vault is the fixture's `user`.
 ///
-/// Route graph (five pools, both versions, native ETH in the middle):
-///   token0 --V3--  token1 --V3--  tokenC
+/// Route graph (six pools, both versions, native ETH in the middle):
+///   token0 --V3--  token1 --V3--  tokenC --V3--  tokenD
 ///   token0 --V4--  token1 --V4--  ETH  --V4--  tokenC
+/// tokenD lets the four-leg route ({_route}) end on a token no earlier leg spent. Over the other four
+/// tokens alone a four-leg route has to loop, and a call that loops must lose nothing
+/// (UniswapSwapProxy, the loss check on loops; LobsterLoopLoss.t.sol), which no loop here can do: every
+/// pool starts at price 1 and charges a fee.
 contract LobsterProxyV4BatchTest is BatchSwapFixture {
     using PoolIdLibrary for PoolKey;
 
@@ -39,6 +43,7 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
     uint8 constant E_V4_01 = 2;
     uint8 constant E_V4_E1 = 3;
     uint8 constant E_V4_EC = 4;
+    uint8 constant E_V3_CD = 5;
     address constant ETH = address(0);
     bytes32 constant TRANSFER_TOPIC = keccak256("Transfer(address,address,uint256)");
 
@@ -46,8 +51,10 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
     MockERC20 tokenC;
     ProxyPoolKey nativeKeyC;
     address pool1C; // the V3 token1/tokenC pool
+    MockERC20 tokenD;
+    address poolCD; // the V3 tokenC/tokenD pool
     address attacker = makeAddr("attacker");
-    bytes32[5] keys; // registry key per edge
+    bytes32[6] keys; // registry key per edge
 
     function setUp() public override {
         super.setUp();
@@ -58,12 +65,52 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         tokenC.mint(address(this), 100_000e18);
         tokenC.approve(address(proxy), type(uint256).max);
         tokenC.approve(address(lpRouter), type(uint256).max);
-        IUniswapV3FactoryMinimal(v3Factory).createPool(address(token1), address(tokenC), FEE);
-        pool1C = address(_v3PoolFor(address(token1), address(tokenC)));
-        IUniswapV3PoolMinimal(pool1C).initialize(SQRT_PRICE_1_1);
-        (address a, address b) =
-            address(token1) < address(tokenC) ? (address(token1), address(tokenC)) : (address(tokenC), address(token1));
-        _allow(address(this), proxy.v3Key(pool1C), MINT);
+        pool1C = _addV3Pool(address(token1), address(tokenC));
+        PoolKey memory kc = _v4CoreKey(ETH, address(tokenC));
+        manager.initialize(kc, SQRT_PRICE_1_1);
+        _addV4Liquidity(kc, 10_000e18);
+        nativeKeyC = _toProxyKey(kc);
+
+        // A fifth token, counting native ETH: V3 tokenC/tokenD, the last pool of {_route}. The vault
+        // only receives it, so it needs no funds or approval for it.
+        tokenD = new MockERC20("Token D", "TKD", 18);
+        tokenD.mint(address(this), 100_000e18);
+        tokenD.approve(address(proxy), type(uint256).max);
+        poolCD = _addV3Pool(address(tokenC), address(tokenD));
+
+        // The vault: funded and approving the proxy for tokenC too
+        tokenC.mint(user, 10_000e18);
+        vm.prank(user);
+        tokenC.approve(address(lobster), type(uint256).max);
+
+        // Every pool registered for swaps
+        keys[E_V3_01] = lobster.v3Key(address(v3Pool));
+        keys[E_V3_1C] = lobster.v3Key(pool1C);
+        keys[E_V4_01] = lobster.v4Key(cleanKey);
+        keys[E_V4_E1] = lobster.v4Key(nativeKey);
+        keys[E_V4_EC] = lobster.v4Key(nativeKeyC);
+        keys[E_V3_CD] = lobster.v3Key(poolCD);
+        for (uint256 i = 0; i < 6; i++) {
+            _setKey(keys[i], SWAP);
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------
+
+    function _v3PoolFor(address x, address y) internal view returns (IUniswapV3PoolMinimal) {
+        return IUniswapV3PoolMinimal(IUniswapV3FactoryMinimal(v3Factory).getPool(x, y, FEE));
+    }
+
+    /// @dev Creates the V3 `x`/`y` pool at price 1 and adds 1000 of each token to it, around that price,
+    /// through the proxy and from this contract
+    function _addV3Pool(address x, address y) internal returns (address pool) {
+        IUniswapV3FactoryMinimal(v3Factory).createPool(x, y, FEE);
+        pool = address(_v3PoolFor(x, y));
+        IUniswapV3PoolMinimal(pool).initialize(SQRT_PRICE_1_1);
+        (address a, address b) = x < y ? (x, y) : (y, x);
+        _allow(address(this), proxy.v3Key(pool), MINT);
         proxy.mint(
             MintParams({
                 token0: a,
@@ -79,33 +126,6 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
                 deadline: block.timestamp
             })
         );
-        PoolKey memory kc = _v4CoreKey(ETH, address(tokenC));
-        manager.initialize(kc, SQRT_PRICE_1_1);
-        _addV4Liquidity(kc, 10_000e18);
-        nativeKeyC = _toProxyKey(kc);
-
-        // The vault: funded and approving the proxy for tokenC too
-        tokenC.mint(user, 10_000e18);
-        vm.prank(user);
-        tokenC.approve(address(lobster), type(uint256).max);
-
-        // Every pool registered for swaps
-        keys[E_V3_01] = lobster.v3Key(address(v3Pool));
-        keys[E_V3_1C] = lobster.v3Key(pool1C);
-        keys[E_V4_01] = lobster.v4Key(cleanKey);
-        keys[E_V4_E1] = lobster.v4Key(nativeKey);
-        keys[E_V4_EC] = lobster.v4Key(nativeKeyC);
-        for (uint256 i = 0; i < 5; i++) {
-            _setKey(keys[i], SWAP);
-        }
-    }
-
-    // ---------------------------------------------------------------------------
-    // Helpers
-    // ---------------------------------------------------------------------------
-
-    function _v3PoolFor(address x, address y) internal view returns (IUniswapV3PoolMinimal) {
-        return IUniswapV3PoolMinimal(IUniswapV3FactoryMinimal(v3Factory).getPool(x, y, FEE));
     }
 
     function _setKey(bytes32 key, uint8 permissions) internal {
@@ -124,6 +144,7 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         if (edge == E_V3_01 || edge == E_V4_01) return (address(token0), address(token1));
         if (edge == E_V3_1C) return (address(token1), address(tokenC));
         if (edge == E_V4_E1) return (ETH, address(token1));
+        if (edge == E_V3_CD) return (address(tokenC), address(tokenD));
         return (ETH, address(tokenC));
     }
 
@@ -146,7 +167,7 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         view
         returns (SwapCalldata.Leg memory leg)
     {
-        leg.v4 = edge != E_V3_01 && edge != E_V3_1C;
+        leg.v4 = edge == E_V4_01 || edge == E_V4_E1 || edge == E_V4_EC;
         leg.tokenIn = tokenIn;
         leg.tokenOut = _otherSide(edge, tokenIn);
         leg.fee = FEE;
@@ -161,15 +182,16 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         leg.held = true;
     }
 
-    /// @dev token0 -V3-> token1 -V4-> ETH -V4-> tokenC -V3-> token1, every output but the last
-    /// parked for the next leg, the last one to the vault
+    /// @dev token0 -V3-> token1 -V4-> ETH -V4-> tokenC -V3-> tokenD, every output but the last
+    /// parked for the next leg, the last one to the vault. Five different tokens, so no leg's output is
+    /// a token an earlier leg spent: the call does not loop.
     function _route() internal view returns (SwapCalldata.Leg[] memory s, uint8[4] memory edges) {
-        edges = [E_V3_01, E_V4_E1, E_V4_EC, E_V3_1C];
+        edges = [E_V3_01, E_V4_E1, E_V4_EC, E_V3_CD];
         s = new SwapCalldata.Leg[](4);
         s[0] = _leg(E_V3_01, address(token0), 1e18, true);
         s[1] = _held(E_V4_E1, address(token1), true);
         s[2] = _held(E_V4_EC, ETH, true);
-        s[3] = _held(E_V3_1C, address(tokenC), false);
+        s[3] = _held(E_V3_CD, address(tokenC), false);
     }
 
     /// @dev The `data` argument of `swap` running `legs`, with the current block as deadline
@@ -182,6 +204,11 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         h[1] = token1.balanceOf(who);
         h[2] = tokenC.balanceOf(who);
         h[3] = who.balance;
+    }
+
+    /// @dev What `who` holds of `token`, native ETH included; unlike {_who}, any token of the fixture
+    function _balanceOf(address token, address who) internal view returns (uint256) {
+        return token == ETH ? who.balance : MockERC20(token).balanceOf(who);
     }
 
     /// @dev The index of `token` in {_who}'s holdings
@@ -204,16 +231,18 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         for (uint256 i = 0; i < 4; i++) {
             assertEq(p[i], 0, "proxy holds funds");
         }
+        assertEq(tokenD.balanceOf(address(lobster)), 0, "proxy holds funds");
     }
 
     function _expectUnlocks(uint64 count) internal {
         vm.expectCall(address(manager), abi.encodeWithSelector(IPoolManagerMinimal.unlock.selector), count);
     }
 
-    /// @dev Neither V3 pool may be swapped on for the rest of the test
+    /// @dev No V3 pool may be swapped on for the rest of the test
     function _expectNoV3Swap() internal {
         vm.expectCall(address(v3Pool), abi.encodeWithSelector(IUniswapV3PoolMinimal.swap.selector), 0);
         vm.expectCall(pool1C, abi.encodeWithSelector(IUniswapV3PoolMinimal.swap.selector), 0);
+        vm.expectCall(poolCD, abi.encodeWithSelector(IUniswapV3PoolMinimal.swap.selector), 0);
     }
 
     /// @dev Calls `swap(data)` as the vault and requires it to revert with exactly MalformedSwap
@@ -320,19 +349,22 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
     // Multi-leg calls: registered routes run, in one unlock
     // ---------------------------------------------------------------------------
 
-    /// @notice V3 -> V4 -> V4 -> V3 with every pool registered: the whole route shares one unlock,
-    /// the vault pays only the first input, and the final output lands in the vault. (That each leg
-    /// matches the same swap made directly is LobsterChaining.t.sol's subject.)
+    /// @notice V3 -> V4 -> V4 -> V3 with every pool registered (token0 -> token1 -> ETH -> tokenC ->
+    /// tokenD, which does not loop): the whole route shares one unlock, the vault pays only the first
+    /// input, and the final output lands in the vault. (That each leg matches the same swap made
+    /// directly is LobsterChaining.t.sol's subject.)
     function test_chainedRoute_V3_V4_V4_V3_landsInTheVault() public {
         (SwapCalldata.Leg[] memory s,) = _route();
         uint256[4] memory before = _who(user); // token0, token1, tokenC, ETH
+        uint256 dBefore = tokenD.balanceOf(user);
 
         _expectUnlocks(1);
         uint256[] memory amounts = _swapAs(user, s);
 
         uint256[4] memory nowHeld = _who(user);
         assertEq(before[0] - nowHeld[0], 1e18, "the vault paid more than the first input");
-        assertEq(nowHeld[1], before[1] + amounts[3], "final output did not land in the vault");
+        assertEq(tokenD.balanceOf(user), dBefore + amounts[3], "final output did not land in the vault");
+        assertEq(nowHeld[1], before[1], "token1 moved");
         assertEq(nowHeld[2], before[2], "tokenC moved");
         assertEq(nowHeld[3], before[3], "ETH moved");
         _assertNothingParked();
@@ -348,10 +380,10 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         uint256 ethBefore = user.balance;
 
         vm.expectCall(address(v3Pool), abi.encodeWithSelector(IUniswapV3PoolMinimal.swap.selector, address(manager)), 1);
-        vm.expectCall(pool1C, abi.encodeWithSelector(IUniswapV3PoolMinimal.swap.selector, user), 1);
+        vm.expectCall(poolCD, abi.encodeWithSelector(IUniswapV3PoolMinimal.swap.selector, user), 1);
         vm.expectCall(address(manager), abi.encodeWithSelector(IPoolManagerMinimal.take.selector), 1);
         vm.expectCall(
-            address(manager), abi.encodeWithSelector(IPoolManagerMinimal.take.selector, address(tokenC), pool1C), 1
+            address(manager), abi.encodeWithSelector(IPoolManagerMinimal.take.selector, address(tokenC), poolCD), 1
         );
         vm.recordLogs();
         _swapAs(user, s);
@@ -550,7 +582,7 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
     /// in the vault, and no transfer ever involves the attacker. Replaces the rejection of a foreign
     /// recipient (the attacker, the proxy) on any leg, which can no longer be encoded.
     function test_everyLegsOutput_landsInTheVault() public {
-        address[4] memory outs = [address(token1), ETH, address(tokenC), address(token1)];
+        address[4] memory outs = [address(token1), ETH, address(tokenC), address(tokenD)];
         for (uint256 i = 0; i < 4; i++) {
             // The route up to leg i, whose output then leaves the call
             (SwapCalldata.Leg[] memory route,) = _route();
@@ -562,16 +594,17 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
 
             uint256 snap = vm.snapshotState();
             uint256[4] memory before = _who(user);
+            uint256 outBefore = _balanceOf(outs[i], user);
             vm.recordLogs();
             uint256[] memory amounts = _swapAs(user, s);
             VmSafe.Log[] memory logs = vm.getRecordedLogs();
 
-            uint256 k = _slot(outs[i]);
             assertGt(amounts[i], 0, "no output");
-            assertEq(_who(user)[k], before[k] + amounts[i], "the output did not land in the vault");
+            assertEq(_balanceOf(outs[i], user), outBefore + amounts[i], "the output did not land in the vault");
             assertEq(before[0] - token0.balanceOf(user), 1e18, "the vault paid other than the route's input");
             _assertNoTransferInvolves(logs, attacker, "a transfer involved the attacker");
             _assertUnchanged([uint256(0), 0, 0, 0], attacker, "the attacker received something");
+            assertEq(tokenD.balanceOf(attacker), 0, "the attacker received something");
             _assertNothingParked();
             vm.revertToState(snap);
         }
@@ -626,7 +659,11 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
     /// included, paid with msg.value plus some change), each leg's output parked for the next leg or
     /// sent to the vault: whenever a call succeeds, the proxy holds nothing, the attacker got nothing,
     /// and the vault's net change is exactly the route's input and its unparked outputs; whenever it
-    /// fails, nothing moved. A leg can no longer name the attacker as recipient (the old third choice),
+    /// fails, nothing moved. A route nothing else stops (every pool registered, every output but the
+    /// last parked) runs, unless it loops (it comes back to a token an earlier leg spent, as in
+    /// token0 -> token1 -> token0): every pool here starts at price 1 and charges a fee, so a loop always
+    /// ends with less of some token than it paid in, and the loss check on loops must refuse it with
+    /// exactly LossyLoop. A leg can no longer name the attacker as recipient (the old third choice),
     /// so here the attacker is an outsider whose balances must never change.
     function testFuzz_randomRoutes_neverLeakOutsideTheVault(uint256 seed, uint8 hops, uint8 registered) public {
         for (uint256 i = 0; i < 5; i++) {
@@ -636,11 +673,13 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         address token = [address(token0), address(token1), address(tokenC), ETH][seed % 4];
         uint256 amountIn = bound(uint256(keccak256(abi.encode(seed))), 1e15, 5e18);
         SwapCalldata.Leg[] memory s = new SwapCalldata.Leg[](n);
+        bool real = true; // every pool registered and every output but the last parked
         for (uint256 i = 0; i < n; i++) {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             uint8 edge = _edgeFrom(token, r);
             // A real route parks every output but the last; each leg deviates from that one time in eight
             bool park = (r >> 8) % 8 == 0 ? i == n - 1 : i != n - 1;
+            if ((registered >> edge) & 1 == 0 || park != (i != n - 1)) real = false;
             s[i] = i == 0 ? _leg(edge, token, amountIn, park) : _held(edge, token, park);
             token = _otherSide(edge, token);
         }
@@ -650,6 +689,14 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         vm.prank(user);
         (bool ok, bytes memory ret) = address(lobster).call{value: value}(_call(s));
 
+        if (real) {
+            if (_loops(s)) {
+                assertFalse(ok, "a looping route went through");
+                assertEq(ret, abi.encodeWithSelector(IProxyErrors.LossyLoop.selector), "a looping route: reason");
+            } else {
+                assertTrue(ok, "a registered route that does not loop failed");
+            }
+        }
         if (ok) {
             uint256[] memory amounts = abi.decode(ret, (uint256[]));
             int256[4] memory delta;
@@ -670,6 +717,17 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         }
         _assertUnchanged([uint256(0), 0, 0, 0], attacker, "the attacker received something");
         _assertNothingParked();
+    }
+
+    /// @dev Whether `legs` loop: a leg's output is a token an earlier leg spent (UniswapSwapProxy, the
+    /// loss check on loops)
+    function _loops(SwapCalldata.Leg[] memory legs) internal pure returns (bool) {
+        for (uint256 i = 1; i < legs.length; i++) {
+            for (uint256 j = 0; j < i; j++) {
+                if (legs[i].tokenOut == legs[j].tokenIn) return true;
+            }
+        }
+        return false;
     }
 
     function _edgeFrom(address token, uint256 r) internal view returns (uint8) {

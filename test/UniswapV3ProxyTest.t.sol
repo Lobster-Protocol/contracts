@@ -101,7 +101,8 @@ contract NoEthReceiver {
 ///   pool and any recipient but address(0) and the harness itself. The callback charges the account
 ///   holding the harness's lock, the caller of `mint`, never a payer named in its data;
 /// - swaps go through {LobsterProxy-swap}, as one-leg calls built with {SwapCalldata} (two legs where a
-///   property needs PARK and HELD). The swapping accounts register every pool they use with
+///   property needs PARK and HELD, on to a third token, so that the call does not loop back to token0
+///   and lose two fees: {_tokenCPool}). The swapping accounts register every pool they use with
 ///   PERMISSION_SWAP and a band that allows any price: registry and band rules have their own suite
 ///   (LobsterProxy.t.sol), this one tests what a V3 leg does. The proxy is deployed on the same factory
 ///   and on a real PoolManager, which V3 legs never use.
@@ -400,6 +401,36 @@ contract UniswapV3ProxyTest is Test {
         uint256 snap = vm.snapshotState();
         amountIn = _swap(user, _exactOut(tokenIn, tokenOut, amountOut, type(uint128).max));
         vm.revertToState(snap);
+    }
+
+    /// @dev A third token and its token1 / tokenC pool at FEE, opened at price 1 with wide liquidity from
+    /// this contract, and registered for the user's swaps. With token0 and token1 alone, a chain of two
+    /// legs ends on the token it started from: a loop through one pool, which pays its fee twice and so
+    /// reverts (LossyLoop). token0 -> token1 -> tokenC is a chain.
+    function _tokenCPool() internal returns (MockERC20 tokenC, IUniswapV3PoolMinimal poolC) {
+        tokenC = new MockERC20();
+        poolC = IUniswapV3PoolMinimal(factory.createPool(address(token1), address(tokenC), FEE));
+        poolC.initialize(2 ** 96);
+        (address lower, address upper) =
+            address(token1) < address(tokenC) ? (address(token1), address(tokenC)) : (address(tokenC), address(token1));
+        token1.approve(address(proxy), type(uint256).max);
+        tokenC.approve(address(proxy), type(uint256).max);
+        proxy.mintUnchecked(
+            MintParams({
+                token0: lower,
+                token1: upper,
+                fee: FEE,
+                tickLower: TICK_LOWER_WIDE,
+                tickUpper: TICK_UPPER_WIDE,
+                amount0Desired: AMOUNT_DESIRED,
+                amount1Desired: AMOUNT_DESIRED,
+                amount0Min: 0,
+                amount1Min: 0,
+                recipient: address(this),
+                deadline: vm.getBlockTimestamp() + 3600
+            })
+        );
+        _allow(user, address(poolC));
     }
 
     // ===========================================================================
@@ -1487,12 +1518,14 @@ contract UniswapV3ProxyTest is Test {
     }
 
     /// @notice A call with only V3 legs never unlocks the PoolManager: a single leg either way, nor a
-    /// V3 -> V3 chain, whose parked output waits in the proxy itself
+    /// V3 -> V3 chain (token0 -> token1 parked, then token1 -> tokenC held), whose parked output waits
+    /// in the proxy itself
     function testV3OnlySwapNeverUnlocksThePoolManager() public {
         _mintDefaultLiquidity();
+        (MockERC20 tokenC,) = _tokenCPool();
         SwapCalldata.Leg memory parked = _exactIn(address(token0), address(token1), SWAP_AMOUNT, 0);
         parked.park = true;
-        SwapCalldata.Leg memory held = _exactIn(address(token1), address(token0), 0, 0);
+        SwapCalldata.Leg memory held = _exactIn(address(token1), address(tokenC), 0, 0);
         held.held = true;
         bytes memory chain = SwapCalldata.encode(vm.getBlockTimestamp() + 3600, _two(parked, held));
 
@@ -1503,6 +1536,7 @@ contract UniswapV3ProxyTest is Test {
         lobster.swap(chain);
 
         _assertProxyHoldsNothing();
+        assertEq(tokenC.balanceOf(address(lobster)), 0, "proxy holds tokenC");
     }
 
     /// @notice Replaces "force-fed ETH is swept to the caller". `swap` is payable (V4 legs may spend
@@ -1576,14 +1610,21 @@ contract UniswapV3ProxyTest is Test {
     /// @notice Replaces "the proxy is rejected as recipient". A leg names no recipient, so the proxy
     /// only ever gets an output through PARK, for a later leg of the same call. Appending the proxy's
     /// address as a recipient makes the data malformed; parking with no later leg to spend it reverts
-    /// (FundsLeftInProxy) and costs nothing; parked and spent, the round trip ends at the caller.
+    /// (FundsLeftInProxy) and costs nothing; spending it back into token0 on the same pool is a round
+    /// trip that pays the fee twice, a loop that loses, so it reverts (LossyLoop) and costs nothing too;
+    /// parked and spent on into tokenC, on a second pool, the chain ends at the caller.
     function testSwapOutputCanNeverStayInTheProxy() public {
         _mintDefaultLiquidity();
+        (MockERC20 tokenC, IUniswapV3PoolMinimal poolC) = _tokenCPool();
         uint256 userT0Before = token0.balanceOf(user);
         uint256 userT1Before = token1.balanceOf(user);
+        uint256 userTCBefore = tokenC.balanceOf(user);
         uint256 poolT1Before = token1.balanceOf(address(pool));
+        uint256 poolCT1Before = token1.balanceOf(address(poolC));
         SwapCalldata.Leg memory parked = _exactIn(address(token0), address(token1), SWAP_AMOUNT, 0);
         parked.park = true;
+        SwapCalldata.Leg memory back = _exactIn(address(token1), address(token0), 0, 0);
+        back.held = true;
 
         _expectSwapRevert(
             user,
@@ -1591,25 +1632,34 @@ contract UniswapV3ProxyTest is Test {
             _proxyError(IProxyErrors.MalformedSwap.selector)
         );
         _expectSwapRevert(user, _data(parked), _proxyError(IProxyErrors.FundsLeftInProxy.selector));
+        _expectSwapRevert(
+            user,
+            SwapCalldata.encode(vm.getBlockTimestamp() + 3600, _two(parked, back)),
+            _proxyError(IProxyErrors.LossyLoop.selector)
+        );
         assertEq(token0.balanceOf(user), userT0Before, "caller paid");
+        assertEq(token1.balanceOf(user), userT1Before, "caller paid or received token1");
         _assertProxyHoldsNothing();
 
-        SwapCalldata.Leg memory back = _exactIn(address(token1), address(token0), 0, 0);
-        back.held = true;
-        bytes memory roundTrip = SwapCalldata.encode(vm.getBlockTimestamp() + 3600, _two(parked, back));
+        SwapCalldata.Leg memory onward = _exactIn(address(token1), address(tokenC), 0, 0);
+        onward.held = true;
+        bytes memory chain = SwapCalldata.encode(vm.getBlockTimestamp() + 3600, _two(parked, onward));
         vm.prank(user);
-        uint256[] memory amounts = lobster.swap(roundTrip);
+        uint256[] memory amounts = lobster.swap(chain);
 
         assertEq(amounts.length, 2);
+        assertEq(poolT1Before - token1.balanceOf(address(pool)), amounts[0], "the first leg's output is not reported");
         assertEq(
-            token1.balanceOf(address(pool)), poolT1Before, "the second leg did not spend exactly the parked output"
+            token1.balanceOf(address(poolC)) - poolCT1Before,
+            amounts[0],
+            "the second leg did not spend exactly the parked output"
         );
         assertEq(token1.balanceOf(user), userT1Before, "the parked output reached the caller");
-        assertLt(amounts[1], SWAP_AMOUNT, "a round trip cannot gain");
-        assertEq(
-            token0.balanceOf(user), userT0Before - SWAP_AMOUNT + amounts[1], "the round trip did not end at the caller"
-        );
+        assertLt(amounts[1], SWAP_AMOUNT, "at price 1 on both pools, a chain paying two fees cannot gain");
+        assertEq(token0.balanceOf(user), userT0Before - SWAP_AMOUNT, "the caller did not pay exactly its input");
+        assertEq(tokenC.balanceOf(user), userTCBefore + amounts[1], "the chain did not end at the caller");
         _assertProxyHoldsNothing();
+        assertEq(tokenC.balanceOf(address(lobster)), 0, "proxy holds tokenC");
     }
 
     /// @notice Whoever calls, in either direction and for either kind of leg, the pool is told to pay

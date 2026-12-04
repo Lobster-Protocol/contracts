@@ -5,6 +5,11 @@ libs = ["lib"]
 test = "test"
 optimizer = true
 via_ir = true
+# Pinned, so the tests and the deploy build the same bytecode: unset, it follows Forge's default,
+# which moves with Forge releases. Prague is what every test runs under (the EIP-7702 tests need it)
+# and what Ethereum, Arbitrum, Base and Sepolia run. solc 0.8.28 emits no Prague-only opcode for
+# LobsterProxy: its code is the same as a Cancun build, so it needs only transient storage (Cancun).
+evm_version = "prague"
 remappings = [
     "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
     "forge-std/=lib/forge-std/src/",

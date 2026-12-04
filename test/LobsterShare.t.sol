@@ -56,14 +56,20 @@ contract OverReportingPool {
 /// @dev Each call is checked against two independent references:
 /// - {_reference}: the same legs made as one-leg `swap` calls by the user, each given by hand the input
 ///   the rule says (`parked * share >> 128`, or all of it). Amounts and every balance must match to the wei.
+///   It also applies the loss check on loops to their amounts: a call whose legs loop (a leg's output is a
+///   token an earlier leg spent) and leave the user with less of some token must revert `LossyLoop`.
 /// - {_assertMoves}: a model of the proxy's ledger, which predicts every transfer of a token during the call
 ///   (who pays whom, how much, in what order). That is what shows the ledger is right, not only the final
 ///   balances: it fails if a V3 output waits in the wrong place, or if a leg pays from the wrong one.
 ///
 /// Route graph: token0 is the sell token, token1 the token being split.
 ///   token0 --V3,V4--> token1 --V3,V4--> tokenC, tokenD
+///   token1 --V3--> tokenE
 ///   token1 --V4--> ETH --V4--> tokenC, tokenD
-///   tokenC --V3,V4--> tokenD
+///   tokenC --V3,V4--> tokenD --V3--> tokenE
+/// No route comes back to a token it spent, since at these prices such a loop loses. The tests that need
+/// one (a token parked again after a leg spent it) open an arbitrage first ({_openArbitrage}):
+///   token1 --V3,V4--> token0, on two more pools where token1 is dearer
 contract LobsterShareTest is BatchSwapFixture {
     address constant ETH = address(0);
     /// @dev 50% and 60% as Q128: consumers at 50/30/20 are encoded as HALF, SIXTY, then plain HELD
@@ -77,12 +83,23 @@ contract LobsterShareTest is BatchSwapFixture {
     /// @dev The longest order {test_everyOrder_matchesTheLedger} tries. Each extra leg costs 6 times more.
     uint256 constant DEFAULT_MAX_ORDER_LENGTH = 5;
 
+    /// @dev The assets every balance check covers, see {_assets}
+    uint256 constant ASSETS = 6;
+
+    /// @dev The arbitrage pools of {_openArbitrage}: token0 / token1 at tick DEAR_TICK, where token1 is
+    /// worth about 1.2 token0 (1.0001 ** 1800), against 1 on the fixture's pools
+    uint24 constant DEAR_FEE = 500;
+    int24 constant DEAR_TICK_SPACING = 10;
+    int24 constant DEAR_TICK = -1800;
+
     /// @dev What a call's legs did when made one by one, see {_reference}
     struct Reference {
         uint256[] amounts;
         uint256[] paid;
         uint256[] received;
         uint256[] balancesAfter;
+        /// @dev A leg's output is a token an earlier leg spent ({_loops})
+        bool loops;
         /// @dev The error the call must revert with, 0 if it must succeed
         bytes4 failure;
     }
@@ -95,11 +112,14 @@ contract LobsterShareTest is BatchSwapFixture {
 
     MockERC20 public tokenC;
     MockERC20 public tokenD;
+    MockERC20 public tokenE;
     ProxyPoolKey public keyC; // token1 / tokenC
     ProxyPoolKey public keyD; // token1 / tokenD
     ProxyPoolKey public keyCD; // tokenC / tokenD
     ProxyPoolKey public nativeKeyC; // ETH / tokenC
     ProxyPoolKey public nativeKeyD; // ETH / tokenD
+    /// @dev token0 / token1 where token1 is dearer, set by {_openArbitrage}
+    ProxyPoolKey public dearKey;
 
     function setUp() public override {
         super.setUp();
@@ -113,6 +133,9 @@ contract LobsterShareTest is BatchSwapFixture {
         keyCD = _listV4(address(tokenC), address(tokenD), 0);
         nativeKeyC = _listV4(ETH, address(tokenC), 10_000e18);
         nativeKeyD = _listV4(ETH, address(tokenD), 10_000e18);
+        tokenE = _deployToken("Token E", "TKE");
+        _listV3(address(token1), address(tokenE));
+        _listV3(address(tokenD), address(tokenE));
     }
 
     // ---------------------------------------------------------------------------
@@ -202,14 +225,16 @@ contract LobsterShareTest is BatchSwapFixture {
     }
 
     /// @notice Three consumers at 50/30/20, encoded as 50%, 60% of the rest, plain HELD, in every mix of
-    /// versions: each pool gets 50, 30 and 20 percent of what was parked, the last one the rounding dust
+    /// versions: each pool gets 50, 30 and 20 percent of what was parked, the last one the rounding dust.
+    /// The third consumer sells for tokenE on V3 and ETH on V4: no consumer ends in token0, which the
+    /// producer spent, so the call does not loop.
     function test_threeConsumers_50_30_20_everyMixOfVersions() public {
         for (uint256 mix = 0; mix < 16; mix++) {
             uint256 snap = vm.snapshotState();
             SwapCalldata.Leg memory producer = mix & 1 != 0 ? _v4In01(9e18) : _v3In01(9e18);
             SwapCalldata.Leg memory c1 = mix & 2 != 0 ? _v4Consumer(keyC, tokenC) : _v3Consumer(tokenC);
             SwapCalldata.Leg memory c2 = mix & 4 != 0 ? _v4Consumer(keyD, tokenD) : _v3Consumer(tokenD);
-            SwapCalldata.Leg memory c3 = mix & 8 != 0 ? _v4Consumer(nativeKey, ETH) : _v3Back();
+            SwapCalldata.Leg memory c3 = mix & 8 != 0 ? _v4Consumer(nativeKey, ETH) : _v3Consumer(tokenE);
             SwapCalldata.Leg[] memory legs = new SwapCalldata.Leg[](4);
             legs[0] = _park(producer);
             legs[1] = _shareOf(c1, HALF);
@@ -245,14 +270,15 @@ contract LobsterShareTest is BatchSwapFixture {
 
     /// @notice Share legs can park their own outputs: a diamond across versions, whose branches merge. A V3
     /// SHARE leg then pays from credit (`take`) and settles its own output to the PoolManager in the same
-    /// callback.
+    /// callback. The merge sells for tokenE: selling for tokenC, which the leg before it spent, would make
+    /// the call loop.
     function test_diamond_shareLegsPark_andMerge() public {
         SwapCalldata.Leg[] memory legs = new SwapCalldata.Leg[](5);
         legs[0] = _park(_v4In01(4e18)); // token1 as credit
         legs[1] = _park(_shareOf(_v3Consumer(tokenC), SIXTY)); // pays from credit; tokenC to the manager
         legs[2] = _park(_heldOf(_v3Consumer(tokenD))); // pays from credit; tokenD in the proxy
         legs[3] = _park(_heldOf(_v4Between(keyCD, tokenC, tokenD))); // spends tokenC, parks tokenD as credit
-        legs[4] = _heldOf(_v3Between(tokenD, tokenC)); // merges tokenD from credit and proxy
+        legs[4] = _heldOf(_v3Between(tokenD, tokenE)); // merges tokenD from credit and proxy
         _assertRun(legs, _reference(legs));
     }
 
@@ -287,54 +313,87 @@ contract LobsterShareTest is BatchSwapFixture {
     /// environment) over one token, each leg being one of: V3 parks, V4 parks, V3 share, V4 share, V3 held,
     /// V4 held. So this includes every order in which a token is parked again after a partial spend, by any
     /// producer, for any consumer. A call must either revert as the model says (`NothingHeld` when a
-    /// consumer finds nothing, `FundsLeftInProxy` when some is left), or do what the legs made one by one
-    /// do, with exactly the transfers the ledger model predicts.
+    /// consumer finds nothing, `FundsLeftInProxy` when some is left, `LossyLoop` when it loops and loses),
+    /// or do what the legs made one by one do, with exactly the transfers the ledger model predicts.
+    /// Parking token1 again after a leg spent it is a loop: with the consumers selling token1 for tokenC at
+    /// fair prices, such an order loses the token0 its producers paid and reverts `LossyLoop`. So each order
+    /// refused for that runs again on an arbitrage ({_openArbitrage}), its consumers selling token1 back
+    /// for token0 where it is dearer ({_sellingBack}): it then loops without a loss and must run, so every
+    /// order the ledger accepts still runs once, the parked-again ones included.
     function test_everyOrder_matchesTheLedger() public {
         vm.pauseGasMetering();
         uint256 maxLength = vm.envOr("SHARE_MAX_ORDER_LENGTH", DEFAULT_MAX_ORDER_LENGTH);
+        _openArbitrage();
         uint256 orders;
         uint256 succeeded;
+        uint256 lossy;
         for (uint256 length = 1; length <= maxLength; length++) {
             uint256 count = 6 ** length;
             for (uint256 code = 0; code < count; code++) {
-                if (this.checkOrder(code, length)) succeeded++;
+                (bytes4 failure, bool loops) = this.checkOrder(code, length, false);
+                if (failure == bytes4(0)) {
+                    assertFalse(loops, "a loop ran at fair prices");
+                    succeeded++;
+                } else if (failure == IProxyErrors.LossyLoop.selector) {
+                    (failure, loops) = this.checkOrder(code, length, true);
+                    assertEq(failure, bytes4(0), "a loop refused at fair prices did not run on the arbitrage");
+                    assertTrue(loops, "test bug: the order does not loop on the arbitrage");
+                    lossy++;
+                }
                 orders++;
             }
         }
+        (uint256 plain, uint256 looping) = _validOrders(maxLength);
         assertEq(orders, (6 ** (maxLength + 1) - 6) / 5, "test bug: not every order was tried");
-        assertEq(succeeded, _validOrders(maxLength), "the model and the count of valid orders disagree");
+        assertEq(succeeded, plain, "the model and the count of valid orders without a loop disagree");
+        assertEq(lossy, looping, "the model and the count of valid orders with a loop disagree");
     }
 
-    /// @dev How many orders of 1 to `maxLength` legs must succeed, counted without running anything. An order
-    /// succeeds when no consumer finds nothing parked and nothing is parked at its end, and only two states
-    /// matter: from "nothing parked" the 2 producers lead to "parked"; from "parked" the 2 producers and the 2
-    /// shares (which always leave something) stay there, and the 2 plain HELD legs empty it.
-    function _validOrders(uint256 maxLength) internal pure returns (uint256 total) {
+    /// @dev How many orders of 1 to `maxLength` legs the ledger accepts, counted without running anything:
+    /// `plain` ones and `looping` ones. The ledger accepts an order when no consumer finds nothing parked
+    /// and nothing is parked at its end: from "nothing parked" the 2 producers lead to "parked"; from
+    /// "parked" the 2 producers and the 2 shares (which always leave something) stay there, and the 2 plain
+    /// HELD legs empty it. An order loops once a producer runs after a consumer, since it parks again the
+    /// token1 that consumer spent, so each state is also split by "no consumer yet", "a consumer ran" and
+    /// "loops". At fair prices every looping order loses: its producers pay token0 and no leg delivers any.
+    function _validOrders(uint256 maxLength) internal pure returns (uint256 plain, uint256 looping) {
         uint256 empty = 1;
-        uint256 parked = 0;
+        uint256 parked;
+        uint256 parkedAfterConsumer;
+        uint256 emptyAfterConsumer;
+        uint256 parkedLooping;
+        uint256 emptyLooping;
         for (uint256 length = 1; length <= maxLength; length++) {
-            (empty, parked) = (2 * parked, 2 * empty + 4 * parked);
-            total += empty;
+            (empty, parked, parkedAfterConsumer, emptyAfterConsumer, parkedLooping, emptyLooping) =
+            (
+                0,
+                2 * empty + 2 * parked,
+                2 * parked + 2 * parkedAfterConsumer,
+                2 * parked + 2 * parkedAfterConsumer,
+                2 * parkedAfterConsumer + 2 * emptyAfterConsumer + 4 * parkedLooping + 2 * emptyLooping,
+                2 * parkedLooping
+            );
+            plain += emptyAfterConsumer;
+            looping += emptyLooping;
         }
     }
 
     /// @dev One order of {test_everyOrder_matchesTheLedger}, in its own frame so its memory does not
-    /// accumulate. Leaves no trace. Returns whether the call succeeded.
-    function checkOrder(uint256 code, uint256 length) external returns (bool succeeded) {
+    /// accumulate; with `arbitrage`, its consumers sell token1 back for token0 ({_sellingBack}). Leaves no
+    /// trace. Returns how the call ended (0 if it succeeded, else its error) and whether its legs loop.
+    function checkOrder(uint256 code, uint256 length, bool arbitrage) external returns (bytes4, bool) {
         SwapCalldata.Leg[] memory legs = new SwapCalldata.Leg[](length);
         for (uint256 i = 0; i < length; i++) {
             legs[i] = _orderLeg(code % 6);
             code /= 6;
         }
+        if (arbitrage) legs = _sellingBack(legs);
         uint256 snap = vm.snapshotState();
         Reference memory ref = _reference(legs);
-        if (ref.failure == bytes4(0)) {
-            _assertRun(legs, ref);
-            succeeded = true;
-        } else {
-            _assertRefused(legs, ref.failure);
-        }
+        if (ref.failure == bytes4(0)) _assertRun(legs, ref);
+        else _assertRefused(legs, ref.failure);
         vm.revertToStateAndDelete(snap);
+        return (ref.failure, ref.loops);
     }
 
     function _orderLeg(uint256 op) internal view returns (SwapCalldata.Leg memory) {
@@ -348,52 +407,74 @@ contract LobsterShareTest is BatchSwapFixture {
 
     /// @notice A token parked again after a partial spend, the orders that used to be impossible, by name:
     /// outputs can wait in different places, and a HELD leg then spends the credit first and the proxy's
-    /// balance after
+    /// balance after. Parking token1 again after a leg spent it is a loop, so each order runs only when the
+    /// call loses nothing ({_assertParkedAgain}): it reverts `LossyLoop` at fair prices, and runs on an
+    /// arbitrage, where the consumers sell token1 back for token0.
     function test_parkedAgainAfterAPartialSpend() public {
+        _openArbitrage();
+
         // A V3 share decides nothing, so a V4 leg later makes both V3 outputs credit
-        SwapCalldata.Leg[] memory legs = _legs(
-            _park(_v3In01(1e18)),
-            _shareOf(_v3Consumer(tokenC), HALF),
-            _park(_v3In01(1e18)),
-            _shareOf(_v4Consumer(keyC, tokenC), HALF),
-            _heldOf(_v3Consumer(tokenD))
+        _assertParkedAgain(
+            _legs(
+                _park(_v3In01(1e18)),
+                _shareOf(_v3Consumer(tokenC), HALF),
+                _park(_v3In01(1e18)),
+                _shareOf(_v4Consumer(keyC, tokenC), HALF),
+                _heldOf(_v3Consumer(tokenD))
+            )
         );
-        uint256 snap = vm.snapshotState();
-        _assertRun(legs, _reference(legs));
-        vm.revertToStateAndDelete(snap);
 
         // A V4 share decides the first output, a later V4 leg the second: credit twice
-        legs = _legs(
-            _park(_v3In01(1e18)),
-            _shareOf(_v4Consumer(keyC, tokenC), HALF),
-            _park(_v3In01(1e18)),
-            _shareOf(_v3Consumer(tokenC), HALF),
-            _heldOf(_v4Consumer(keyD, tokenD))
+        _assertParkedAgain(
+            _legs(
+                _park(_v3In01(1e18)),
+                _shareOf(_v4Consumer(keyC, tokenC), HALF),
+                _park(_v3In01(1e18)),
+                _shareOf(_v3Consumer(tokenC), HALF),
+                _heldOf(_v4Consumer(keyD, tokenD))
+            )
         );
-        snap = vm.snapshotState();
-        _assertRun(legs, _reference(legs));
-        vm.revertToStateAndDelete(snap);
 
         // Credit (spent by a V4 leg), then the proxy (spent by a plain V3 leg): both places at once
-        legs = _legs(
-            _park(_v3In01(1e18)),
-            _shareOf(_v4Consumer(keyC, tokenC), HALF),
-            _park(_v3In01(1e18)),
-            _heldOf(_v3Consumer(tokenC))
+        _assertParkedAgain(
+            _legs(
+                _park(_v3In01(1e18)),
+                _shareOf(_v4Consumer(keyC, tokenC), HALF),
+                _park(_v3In01(1e18)),
+                _heldOf(_v3Consumer(tokenC))
+            )
         );
-        snap = vm.snapshotState();
-        _assertRun(legs, _reference(legs));
-        vm.revertToStateAndDelete(snap);
 
         // Parked by V4 while the proxy still holds a V3 output
-        legs = _legs(
-            _park(_v3In01(1e18)),
-            _shareOf(_v3Consumer(tokenC), HALF),
-            _park(_v4In01(1e18)),
-            _shareOf(_v3Consumer(tokenD), HALF),
-            _heldOf(_v3Consumer(tokenC))
+        _assertParkedAgain(
+            _legs(
+                _park(_v3In01(1e18)),
+                _shareOf(_v3Consumer(tokenC), HALF),
+                _park(_v4In01(1e18)),
+                _shareOf(_v3Consumer(tokenD), HALF),
+                _heldOf(_v3Consumer(tokenC))
+            )
         );
-        _assertRun(legs, _reference(legs));
+    }
+
+    /// @dev `legs` park token1 again after a consumer spent some, so they loop. At fair prices, with the
+    /// consumers selling token1 for tokenC or tokenD, they lose the token0 the producers paid: the ledger
+    /// accepts them and the loss check alone refuses them, so the call reverts `LossyLoop` and moves
+    /// nothing. The same legs with the consumers selling token1 back for token0 on the arbitrage pools
+    /// ({_sellingBack}), same versions, flags and shares, loop without a loss: they must run like the legs
+    /// made one by one, with exactly the transfers the ledger model predicts. Leaves no trace.
+    function _assertParkedAgain(SwapCalldata.Leg[] memory legs) internal {
+        uint256 snap = vm.snapshotState();
+        Reference memory ref = _reference(legs);
+        assertTrue(ref.loops, "test bug: the legs do not loop");
+        assertEq(ref.failure, IProxyErrors.LossyLoop.selector, "at fair prices the loop must lose, and only that");
+        _assertRefused(legs, ref.failure);
+
+        SwapCalldata.Leg[] memory arbitrage = _sellingBack(legs);
+        Reference memory arbitrageRef = _reference(arbitrage);
+        assertTrue(arbitrageRef.loops, "test bug: the legs do not loop on the arbitrage");
+        _assertRun(arbitrage, arbitrageRef);
+        vm.revertToStateAndDelete(snap);
     }
 
     // ---------------------------------------------------------------------------
@@ -901,15 +982,20 @@ contract LobsterShareTest is BatchSwapFixture {
 
     /// @dev A 1:1 V3 pool with wide liquidity, registered for the user
     function _listV3(address a, address b) internal {
+        _listV3(a, b, FEE, SQRT_PRICE_1_1);
+    }
+
+    /// @dev A V3 pool of fee `fee` at `sqrtPriceX96`, with wide liquidity, registered for the user
+    function _listV3(address a, address b, uint24 fee, uint160 sqrtPriceX96) internal {
         (address t0, address t1) = a < b ? (a, b) : (b, a);
-        address pool = IUniswapV3FactoryMinimal(v3Factory).createPool(t0, t1, FEE);
-        IUniswapV3PoolMinimal(pool).initialize(SQRT_PRICE_1_1);
+        address pool = IUniswapV3FactoryMinimal(v3Factory).createPool(t0, t1, fee);
+        IUniswapV3PoolMinimal(pool).initialize(sqrtPriceX96);
         _allow(address(this), proxy.v3Key(pool), MINT);
         proxy.mint(
             MintParams({
                 token0: t0,
                 token1: t1,
-                fee: FEE,
+                fee: fee,
                 tickLower: -TICK_RANGE,
                 tickUpper: TICK_RANGE,
                 amount0Desired: 1000e18,
@@ -937,6 +1023,22 @@ contract LobsterShareTest is BatchSwapFixture {
         return _v4CoreKey(ProxyCurrency.unwrap(key.currency0), ProxyCurrency.unwrap(key.currency1));
     }
 
+    /// @dev Opens an arbitrage: a V3 pool (fee DEAR_FEE) and a V4 pool (`dearKey`) of token0 / token1, both
+    /// at DEAR_TICK, where token1 is worth about 1.2 token0 while the fixture's pools price it 1. A call
+    /// that buys token1 on the fixture's pools and sells all of it back for token0 on these ends with more
+    /// token0 than it paid, so it loops without a loss.
+    function _openArbitrage() internal {
+        uint160 sqrtPriceX96 = TickMath.getSqrtRatioAtTick(DEAR_TICK);
+        _listV3(address(token0), address(token1), DEAR_FEE, sqrtPriceX96);
+        PoolKey memory core = _v4CoreKey(address(token0), address(token1));
+        core.fee = DEAR_FEE;
+        core.tickSpacing = DEAR_TICK_SPACING;
+        manager.initialize(core, sqrtPriceX96);
+        _addV4Liquidity(core, 0);
+        dearKey = _toProxyKey(core);
+        _allow(user, proxy.v4Key(dearKey), SWAP);
+    }
+
     // ---------------------------------------------------------------------------
     // Helpers: legs
     // ---------------------------------------------------------------------------
@@ -954,9 +1056,21 @@ contract LobsterShareTest is BatchSwapFixture {
         return _v3In(address(token1), address(token), 0, 0);
     }
 
-    /// @dev token1 -> token0 on V3, the pool the V3 producer used
-    function _v3Back() internal view returns (SwapCalldata.Leg memory) {
-        return _v3In(address(token1), address(token0), 0, 0);
+    /// @dev A copy of `legs` where every consumer (a HELD leg, all spending token1) sells token1 back for
+    /// token0 on the arbitrage pool of its own version ({_openArbitrage}), with the same flags and share
+    function _sellingBack(SwapCalldata.Leg[] memory legs) internal view returns (SwapCalldata.Leg[] memory out) {
+        out = new SwapCalldata.Leg[](legs.length);
+        for (uint256 i = 0; i < legs.length; i++) {
+            SwapCalldata.Leg memory leg = abi.decode(abi.encode(legs[i]), (SwapCalldata.Leg));
+            if (leg.held) {
+                require(leg.tokenIn == address(token1), "test bug: a consumer of another token");
+                require(leg.sqrtPriceLimitX96 == 0, "test bug: a limit for another pool");
+                leg.tokenOut = address(token0);
+                leg.fee = DEAR_FEE;
+                if (leg.v4) leg.tickSpacing = DEAR_TICK_SPACING;
+            }
+            out[i] = leg;
+        }
     }
 
     function _v3Between(MockERC20 tokenIn, MockERC20 tokenOut) internal pure returns (SwapCalldata.Leg memory leg) {
@@ -1125,13 +1239,13 @@ contract LobsterShareTest is BatchSwapFixture {
     // Helpers: the references
     // ---------------------------------------------------------------------------
 
-    function _assets() internal view returns (address[5] memory) {
-        return [address(token0), address(token1), address(tokenC), address(tokenD), ETH];
+    function _assets() internal view returns (address[ASSETS] memory) {
+        return [address(token0), address(token1), address(tokenC), address(tokenD), address(tokenE), ETH];
     }
 
     function _assetIndex(address token) internal view returns (uint256) {
-        address[5] memory assets = _assets();
-        for (uint256 i = 0; i < 5; i++) {
+        address[ASSETS] memory assets = _assets();
+        for (uint256 i = 0; i < ASSETS; i++) {
             if (assets[i] == token) return i;
         }
         revert("unknown token");
@@ -1145,29 +1259,32 @@ contract LobsterShareTest is BatchSwapFixture {
     /// side is what those three lose or gain, and the amounts already pin it per leg.
     function _balances() internal view returns (uint256[] memory b) {
         address[3] memory holders = [user, address(manager), address(proxy)];
-        address[5] memory assets = _assets();
-        b = new uint256[](15);
+        address[ASSETS] memory assets = _assets();
+        b = new uint256[](3 * ASSETS);
         for (uint256 h = 0; h < 3; h++) {
-            for (uint256 a = 0; a < 5; a++) {
-                b[5 * h + a] = _balanceOf(assets[a], holders[h]);
+            for (uint256 a = 0; a < ASSETS; a++) {
+                b[ASSETS * h + a] = _balanceOf(assets[a], holders[h]);
             }
         }
     }
 
     function _assertBalancesEq(uint256[] memory actual, uint256[] memory expected, string memory ctx) internal pure {
         string[3] memory holders = ["user", "PoolManager", "proxy"];
-        string[5] memory assets = ["token0", "token1", "tokenC", "tokenD", "ETH"];
+        string[ASSETS] memory assets = ["token0", "token1", "tokenC", "tokenD", "tokenE", "ETH"];
         for (uint256 i = 0; i < expected.length; i++) {
-            assertEq(actual[i], expected[i], string.concat(ctx, ": ", holders[i / 5], " ", assets[i % 5]));
+            assertEq(actual[i], expected[i], string.concat(ctx, ": ", holders[i / ASSETS], " ", assets[i % ASSETS]));
         }
     }
 
     /// @dev Each leg as a one-leg `swap` by the user, delivering to the user. A HELD leg gets by hand the
     /// input the rule says: what earlier legs parked and later ones have not spent, times its share. If the
-    /// rule says the call must fail, `failure` says how, and the legs after that one do not run. Rewinds.
+    /// rule says the call must fail, `failure` says how, and the legs after that one do not run. The call
+    /// checks in this order: `NothingHeld` when a leg runs, `FundsLeftInProxy` once all have run, and last
+    /// the loss check on loops (`LossyLoop`, {_losesSomeToken}). Rewinds.
     function _reference(SwapCalldata.Leg[] memory legs) internal returns (Reference memory ref) {
         uint256 snap = vm.snapshotState();
-        uint256[5] memory parked;
+        uint256[ASSETS] memory parked;
+        ref.loops = _loops(legs);
         ref.amounts = new uint256[](legs.length);
         ref.paid = new uint256[](legs.length);
         ref.received = new uint256[](legs.length);
@@ -1197,12 +1314,40 @@ contract LobsterShareTest is BatchSwapFixture {
             if (legs[i].park) parked[_assetIndex(one.tokenOut)] += ref.received[i];
         }
         if (ref.failure == bytes4(0)) {
-            for (uint256 t = 0; t < 5; t++) {
+            for (uint256 t = 0; t < ASSETS; t++) {
                 if (parked[t] != 0) ref.failure = IProxyErrors.FundsLeftInProxy.selector;
             }
         }
+        if (ref.failure == bytes4(0) && ref.loops && _losesSomeToken(legs, ref)) {
+            ref.failure = IProxyErrors.LossyLoop.selector;
+        }
         ref.balancesAfter = _balances();
         vm.revertToStateAndDelete(snap);
+    }
+
+    /// @dev Whether a leg's output is a token an earlier leg spent
+    function _loops(SwapCalldata.Leg[] memory legs) internal pure returns (bool) {
+        for (uint256 i = 1; i < legs.length; i++) {
+            for (uint256 j = 0; j < i; j++) {
+                if (legs[j].tokenIn == legs[i].tokenOut) return true;
+            }
+        }
+        return false;
+    }
+
+    /// @dev Whether the legs made one by one ({_reference}) leave the user with less of some token than it
+    /// paid in, counting what the call itself would take from it and deliver to it: every input but a HELD
+    /// leg's, every output but a PARK leg's
+    function _losesSomeToken(SwapCalldata.Leg[] memory legs, Reference memory ref) internal view returns (bool) {
+        int256[ASSETS] memory net;
+        for (uint256 i = 0; i < legs.length; i++) {
+            if (!legs[i].held) net[_assetIndex(legs[i].tokenIn)] -= SafeCast.toInt256(ref.paid[i]);
+            if (!legs[i].park) net[_assetIndex(legs[i].tokenOut)] += SafeCast.toInt256(ref.received[i]);
+        }
+        for (uint256 t = 0; t < ASSETS; t++) {
+            if (net[t] < 0) return true;
+        }
+        return false;
     }
 
     /// @dev Runs `legs` as one call by the user. It must succeed, match `ref` leg by leg and balance by
@@ -1222,12 +1367,16 @@ contract LobsterShareTest is BatchSwapFixture {
             );
         }
         _assertBalancesEq(_balances(), ref.balancesAfter, "call vs one-leg calls");
+        _assertMoves(legs, ref, logs, address(token0));
         _assertMoves(legs, ref, logs, address(token1));
         _assertMoves(legs, ref, logs, address(tokenC));
         _assertMoves(legs, ref, logs, address(tokenD));
+        _assertMoves(legs, ref, logs, address(tokenE));
+        assertEq(token0.balanceOf(address(proxy)), 0, "proxy retained token0");
         assertEq(token1.balanceOf(address(proxy)), 0, "proxy retained token1");
         assertEq(tokenC.balanceOf(address(proxy)), 0, "proxy retained tokenC");
         assertEq(tokenD.balanceOf(address(proxy)), 0, "proxy retained tokenD");
+        assertEq(tokenE.balanceOf(address(proxy)), 0, "proxy retained tokenE");
         assertEq(address(proxy).balance, 0, "proxy retained ETH");
     }
 
