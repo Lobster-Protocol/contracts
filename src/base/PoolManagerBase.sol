@@ -66,8 +66,9 @@ abstract contract PoolManagerBase is Guards, IUnlockCallback {
             mstore(0, 0x1e2eaeaf) // extsload(bytes32)
             mstore(0x20, stateSlot)
             if iszero(staticcall(gas(), manager, 0x1c, 0x24, 0, 0x20)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
+                let m := mload(0x40)
+                returndatacopy(m, 0, returndatasize())
+                revert(m, returndatasize())
             }
             if lt(returndatasize(), 0x20) { revert(0, 0) }
             tick := signextend(2, shr(160, mload(0)))

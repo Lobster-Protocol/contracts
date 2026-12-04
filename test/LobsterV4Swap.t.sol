@@ -19,6 +19,8 @@ import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {Hooks} from "v4-core/src/libraries/Hooks.sol";
 import {DeltaReturningHook} from "v4-core/src/test/DeltaReturningHook.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
+// solmate's mock, like the fixture's tokens (see BatchSwapFixture)
+import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
 
 /// @notice A caller that cannot receive ETH: no `receive` and no `fallback`, so any ETH sent to it reverts
 contract CannotReceiveEth {}
@@ -224,6 +226,20 @@ contract LobsterV4SwapTest is BatchSwapFixture {
         }
         assertEq(selector, IUnlockCallback.unlockCallback.selector, "fixture: not an unlockCallback");
         assertEq(callback[68], bytes1(0x01), "fixture: not a swap unlock (SWAP_TAG)");
+    }
+
+    /// @dev A third token, tokenC, and a hookless V4 ETH/tokenC pool like `nativeKey` (same fee,
+    /// tickSpacing, price and liquidity), which `user` registers for swaps like the fixture's pools. The
+    /// vault only receives tokenC, so it needs no funds or approval for it.
+    function _addNativePoolC() internal returns (MockERC20 tokenC, ProxyPoolKey memory nativeKeyC) {
+        tokenC = new MockERC20("Token C", "TKC", 18);
+        tokenC.mint(address(this), 100_000e18);
+        tokenC.approve(address(lpRouter), type(uint256).max);
+        PoolKey memory kc = _v4CoreKey(address(0), address(tokenC));
+        manager.initialize(kc, SQRT_PRICE_1_1);
+        _addV4Liquidity(kc, 10_000e18);
+        nativeKeyC = _toProxyKey(kc);
+        _allow(user, proxy.v4Key(nativeKeyC), SWAP);
     }
 
     /// @dev Word `i` of the swap payload in `callback`, an `unlockCallback` calldata (selector, offset and
@@ -545,13 +561,17 @@ contract LobsterV4SwapTest is BatchSwapFixture {
     /// output paid straight to the PoolManager for the HELD V4 leg that spends it (ETH out), then ETH in,
     /// paid from the msg.value the payload claims. With the proxy holding more force-fed ETH than that,
     /// nothing runs either, and the ETH stays in the proxy.
+    /// @dev The ETH-in leg buys a third token, tokenC, on its own ETH/tokenC pool: buying token1 back, as
+    /// the ETH/token1 pool would, makes the call a loop that loses token0, which the loss check refuses,
+    /// and the payload is captured from a real call that must run.
     function test_unlockCallback_nativeAndToManagerPayloadOutsideASwap_reverts() public {
+        (MockERC20 tokenC, ProxyPoolKey memory nativeKeyC) = _addNativePoolC();
         SwapCalldata.Leg[] memory legs = new SwapCalldata.Leg[](3);
         legs[0] = _v3In(address(token0), address(token1), 1e18, 0);
         legs[0].park = true; // spent by a V4 leg, so paid by the V3 pool straight to the PoolManager
         legs[1] = _v4In(nativeKey, false, 0, 0); // token1, all leg 0 parked, in; ETH out
         legs[1].held = true;
-        legs[2] = _v4In(nativeKey, true, 0.5e18, 0); // ETH in, from msg.value
+        legs[2] = _v4In(nativeKeyC, true, 0.5e18, 0); // ETH in, from msg.value; tokenC out
         uint256 value = 1e18;
         bytes memory callback = _capturedSwapCallback(legs, value);
         assertEq(_payloadWord(callback, 0), 3, "fixture: legs");
@@ -559,11 +579,25 @@ contract LobsterV4SwapTest is BatchSwapFixture {
         assertEq(bytes32(_payloadWord(callback, 2)), proxy.v3Key(address(v3Pool)), "fixture: leg 0's pool");
         assertTrue(_payloadWord(callback, 3) & TO_MANAGER != 0, "fixture: leg 0 not paid to the PoolManager");
         assertEq(bytes32(_payloadWord(callback, 4)), proxy.v4Key(nativeKey), "fixture: leg 1's pool");
-        assertEq(bytes32(_payloadWord(callback, 6)), proxy.v4Key(nativeKey), "fixture: leg 2's pool");
+        assertEq(bytes32(_payloadWord(callback, 6)), proxy.v4Key(nativeKeyC), "fixture: leg 2's pool");
 
         // More ETH than the payload claims, force-fed: the only ETH a forged native leg could pay with
         vm.deal(address(proxy), 3 * value);
+        address[3] memory holders = [user, address(proxy), address(manager)];
+        uint256[3] memory tokenCBefore;
+        for (uint256 i = 0; i < 3; i++) {
+            tokenCBefore[i] = tokenC.balanceOf(holders[i]);
+        }
+        uint160 priceCBefore = _sqrtPriceOf(nativeKeyC);
+
         _assertForgedSwapCallbackDoesNothing(callback);
+
+        // ...and nothing moved on leg 2's pool either
+        string[3] memory names = ["the user", "the proxy", "the PoolManager"];
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(tokenC.balanceOf(holders[i]), tokenCBefore[i], string.concat(names[i], ": tokenC moved"));
+        }
+        assertEq(_sqrtPriceOf(nativeKeyC), priceCBefore, "leg 2's pool: price moved");
     }
 
     /// @notice The deadline is one uint32 for the whole call: past it, exact input and exact output alike

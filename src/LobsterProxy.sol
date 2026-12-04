@@ -61,15 +61,17 @@ import {PoolManagerBase} from "./base/PoolManagerBase.sol";
 /// one either; see {UniswapSwapProxy} KNOWN BEHAVIOURS for the one-sided fee token that can spend them.
 ///
 /// HOW A VAULT USES IT.
-/// - The vault's owners register its pools with `setPools` and set their price bands with
-///   `setPriceBand`. For V4 liquidity they also configure its Roles modifier and this contract's role
-///   on it with `setV4Roles`, from the Safe itself.
+/// - The vault's owners register its pools with `setPools`, set their price bands with
+///   `setPriceBand`, and the vault's cooldowns and loss check on loops with `setCooldowns` and
+///   `setLoopCheck` ({VaultSettings}). For V4 liquidity they also configure its Roles modifier and this
+///   contract's role on it with `setV4Roles`, from the Safe itself.
 /// - The executor operates the vault through Zodiac Roles. Roles must allow the executor ONLY `swap`,
 ///   `mint`, `modifyLiquidityV4` and their recording variants `mintWithRecording` and
-///   `modifyLiquidityV4WithRecording` on this contract. NEVER `setPools`, `setPriceBand` or
-///   `setV4Roles`: an executor allowed to call them could register any pool for the vault, or widen
-///   a band until it protects nothing. `swap` and both V4 liquidity functions are payable; Roles must
-///   allow `value` on them only if the vault should pay native ETH.
+///   `modifyLiquidityV4WithRecording` on this contract. NEVER `setPools`, `setPriceBand`,
+///   `setCooldowns`, `setLoopCheck` or `setV4Roles`: an executor allowed to call them could register any
+///   pool for the vault, widen a band until it protects nothing, or switch the cooldowns or the loss
+///   check off. `swap` and both V4 liquidity functions are payable; Roles must allow `value` on them
+///   only if the vault should pay native ETH.
 /// - This contract itself holds a dedicated role on each vault's modifier, for V4 liquidity only; see
 ///   {UniswapV4LiquidityProxy} for exactly what that role must allow.
 /// - Register only pools whose tokens run no outside code in their transfers: such a token could

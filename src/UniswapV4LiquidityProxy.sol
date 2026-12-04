@@ -3,6 +3,7 @@ pragma solidity >=0.8.27;
 
 import {PoolManagerBase} from "./base/PoolManagerBase.sol";
 import {PoolRegistry} from "./base/PoolRegistry.sol";
+import {VaultSettings} from "./base/VaultSettings.sol";
 import {PositionRecorder, Range} from "./base/PositionRecorder.sol";
 import {
     IPoolManagerMinimal,
@@ -26,8 +27,9 @@ struct V4LiquidityOp {
     int256 liquidityDelta;
     /// @dev The vault's free choice; lets it hold several positions over the same range
     bytes32 salt;
-    /// @dev Adding: the most the vault pays of currency0. Removing or collecting: the least it
-    /// receives, fees included.
+    /// @dev Adding: the most the vault deposits of currency0 into the position, not counting the fees
+    /// the position is paid out at the same time. Removing or collecting: the least it receives, fees
+    /// included.
     uint128 amount0Limit;
     /// @dev Same, for currency1
     uint128 amount1Limit;
@@ -58,6 +60,11 @@ struct V4LiquidityOp {
 /// - Only an unlock opened by `modifyLiquidityV4` reaches the liquidity branch of `unlockCallback`:
 ///   the call must come from the PoolManager, carry `LIQUIDITY_TAG`, and find the context
 ///   `modifyLiquidityV4` stored in transient storage.
+/// - Only this contract's own calls can use its role to modify liquidity: {check}, the role's condition
+///   on `modifyLiquidity`, allows a call only while `modifyLiquidityV4` is making one, through the
+///   modifier that operation runs through. Any other member of the role is refused, even mid-operation,
+///   unless its code runs inside that call: a guard the owners installed on the modifier or the Safe.
+///   Never make such a guard a member of the role.
 /// - Adding liquidity needs `PERMISSION_MINT` on the pool's V4 key (its PoolId) in the vault's own
 ///   {PoolRegistry} entries, and the pool's current tick inside the vault's price band for that key.
 ///   Removing and collecting never depend on the registry or the band: a vault can always exit, even
@@ -78,11 +85,19 @@ struct V4LiquidityOp {
 ///       approval above) and `settleFor`.
 ///
 /// Abstract on purpose: this is a mixin combined into {LobsterProxy}. Deploy that rather than this.
-abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, PositionRecorder, ICustomCondition {
+abstract contract UniswapV4LiquidityProxy is
+    PoolManagerBase,
+    PoolRegistry,
+    VaultSettings,
+    PositionRecorder,
+    ICustomCondition
+{
     using BalanceDeltaLibrary for BalanceDelta;
 
     /// @dev Transient context of the operation in progress: keccak256("lobster.V4LiquidityProxy.context")
-    /// and the next three slots hold the vault, its Roles modifier, the role key and msg.value.
+    /// and the next three slots hold the vault, its Roles modifier, the role key and msg.value. Read by
+    /// the callback and by {check}; zero outside an operation. The slot after them is 1 only while
+    /// {_modifyAsVault} makes its Roles call ({check}).
     uint256 private constant CONTEXT_SLOT = 0xc99a7bc870431655f3b19b4b23bc3dc010e0d34c076f3ad995b7245c6c505391;
 
     /// @dev `modifyLiquidity(PoolKey,ModifyLiquidityParams,bytes)` with empty hook data: selector, five
@@ -175,11 +190,13 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
         require(roles.rolesModifier != address(0), V4RolesNotSet());
         _requireRolesOf(roles.rolesModifier, msg.sender);
 
+        bool adds = false;
         for (uint256 i = 0; i < ops.length; i++) {
             // A call is all or nothing: one invalid operation refuses the whole batch
             // forge-lint: disable-next-line(require-revert-in-loop)
             require(address(ops[i].key.hooks) == address(0), HooksNotSupported());
             if (ops[i].liquidityDelta > 0) {
+                adds = true;
                 bytes32 poolId = keccak256(abi.encode(ops[i].key));
                 (int24 minTick, int24 maxTick) = _requireAllowed(msg.sender, poolId, PERMISSION_MINT);
                 // Checked once, up front: the unlock below only modifies liquidity, which never moves
@@ -187,6 +204,9 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
                 _requireInBand(_currentTick(poolId), minTick, maxTick);
             }
         }
+        // A call that adds liquidity counts once against the add cooldown, however many ranges it adds
+        // to; removing and collecting never do ({VaultSettings})
+        if (adds) _useAddCooldown(msg.sender);
 
         _setContext(msg.sender, roles.rolesModifier, roles.roleKey, msg.value);
         bytes memory result = POOL_MANAGER.unlock(bytes.concat(LIQUIDITY_TAG, abi.encode(ops)));
@@ -270,6 +290,10 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
         private
         returns (int256 amount0, int256 amount1)
     {
+        // {check} says yes only while this flag is set. Until the call returns, the only code that runs
+        // is the vault's own modifier and Safe (with any guard its owners installed) and the
+        // PoolManager on a hookless pool: no token, nothing an outsider controls.
+        _setModifying(true);
         (bool success, bytes memory returnData) = IRoles(rolesModifier)
             .execTransactionWithRoleReturnData(
                 address(POOL_MANAGER),
@@ -291,14 +315,16 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
                 roleKey,
                 true
             );
+        _setModifying(false);
         // `shouldRevert` makes Roles revert on failure; a modifier that reports one without reverting is
         // refused too
         require(success, RolesCallFailed());
-        (BalanceDelta callerDelta,) = abi.decode(returnData, (BalanceDelta, BalanceDelta));
+        // callerDelta = the position's principal + the fees it was paid out (v4-core PoolManager)
+        (BalanceDelta callerDelta, BalanceDelta feesAccrued) = abi.decode(returnData, (BalanceDelta, BalanceDelta));
         amount0 = callerDelta.amount0();
         amount1 = callerDelta.amount1();
-        _checkLimit(op.liquidityDelta, amount0, op.amount0Limit);
-        _checkLimit(op.liquidityDelta, amount1, op.amount1Limit);
+        _checkLimit(op.liquidityDelta, amount0, feesAccrued.amount0(), op.amount0Limit);
+        _checkLimit(op.liquidityDelta, amount1, feesAccrued.amount1(), op.amount1Limit);
     }
 
     /// @dev The vault takes what it is owed, to itself, through its Roles modifier
@@ -340,11 +366,15 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
         }
     }
 
-    /// @dev Adding: `limit` is the most the vault pays. Removing or collecting: the least it receives.
-    function _checkLimit(int256 liquidityDelta, int256 amount, uint128 limit) private pure {
+    /// @dev Adding: `limit` is the most the vault deposits into the position. That is `amount` without
+    /// `fees`, the fees the position was paid out at the same time, which would otherwise offset the
+    /// deposit and loosen the limit. Removing or collecting: the least it receives, fees included.
+    function _checkLimit(int256 liquidityDelta, int256 amount, int256 fees, uint128 limit) private pure {
         if (liquidityDelta > 0) {
+            // Both are int128 values, so the difference cannot overflow
+            int256 deposit = amount - fees;
             // forge-lint: disable-next-line(unsafe-typecast)
-            if (amount < 0) require(uint256(-amount) <= limit, TooMuchRequested());
+            if (deposit < 0) require(uint256(-deposit) <= limit, TooMuchRequested());
         } else {
             // forge-lint: disable-next-line(unsafe-typecast)
             require(amount >= 0 && uint256(amount) >= limit, TooLittleReceived());
@@ -403,6 +433,18 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
         }
     }
 
+    function _setModifying(bool modifying) private {
+        assembly ("memory-safe") {
+            tstore(add(CONTEXT_SLOT, 4), modifying)
+        }
+    }
+
+    function _modifying() private view returns (bool modifying) {
+        assembly ("memory-safe") {
+            modifying := tload(add(CONTEXT_SLOT, 4))
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // The Roles custom condition
     // ---------------------------------------------------------------------------------------------
@@ -411,9 +453,18 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
     /// @dev Called by a vault's Roles modifier (msg.sender) while it authorizes the vault's
     /// `modifyLiquidity` call, i.e. in the middle of `modifyLiquidityV4`: deliberately `view` and not
     /// behind the reentrancy lock. Decodes the whole calldata itself and never reverts, whatever the
-    /// input. Allows the call only if it is a plain call of `modifyLiquidity` on the PoolManager, with
-    /// no value, a hookless pool and empty hook data, and, when it adds liquidity, the vault (the
-    /// modifier's avatar) has `PERMISSION_MINT` on the pool.
+    /// input. Allows the call only if:
+    /// - it is this contract's own: made while `modifyLiquidityV4` runs, from {_modifyAsVault}, and
+    ///   msg.sender is the modifier that operation runs through (its transient context). The role
+    ///   exists for this contract's calls only: any other member of it, such as a helper contract or
+    ///   the executor added by mistake, is refused, removals included, even if an operation in
+    ///   progress hands it control (through a token that runs outside code). The one exception is
+    ///   code that runs inside this contract's call itself, a guard the owners installed on the
+    ///   modifier or the Safe: never make such a guard a member of the role. Without this check, such a
+    ///   member could add the vault's liquidity at a price outside the band or during the add cooldown;
+    /// - it is a plain call of `modifyLiquidity` on the PoolManager, with no value, a hookless pool
+    ///   and empty hook data;
+    /// - when it adds liquidity, the vault of that operation has `PERMISSION_MINT` on the pool.
     function check(
         address to,
         uint256 value,
@@ -428,6 +479,13 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
         override
         returns (bool, bytes32)
     {
+        // Zero outside an operation. `_modifyLiquidityV4` checked, before setting it, that the modifier
+        // has the vault as both avatar and target.
+        (address vault, address rolesModifier,,) = _context();
+        if (vault == address(0) || msg.sender != rolesModifier || !_modifying()) {
+            return (false, "Not the proxy's call");
+        }
+
         if (to != address(POOL_MANAGER)) return (false, "Not the PoolManager");
         if (value != 0) return (false, "Value not allowed");
         if (operation != uint8(Operation.Call)) return (false, "Not a call");
@@ -447,8 +505,6 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
 
         // forge-lint: disable-next-line(unsafe-typecast)
         if (int256(_calldataWord(data, 7)) > 0) {
-            (bool ok, address vault) = _avatarOfCaller();
-            if (!ok) return (false, "No avatar");
             // The PoolId: keccak256 of the five key words, validated above, hence canonical
             if (!_hasPermission(vault, keccak256(data[4:164]), PERMISSION_MINT)) return (false, "Pool not allowed");
         }
@@ -467,16 +523,5 @@ abstract contract UniswapV4LiquidityProxy is PoolManagerBase, PoolRegistry, Posi
     function _isInt24(uint256 word) private pure returns (bool) {
         // forge-lint: disable-next-line(unsafe-typecast)
         return int256(word) == int256(int24(int256(word)));
-    }
-
-    /// @dev `IRoles(msg.sender).avatar()`, without reverting if msg.sender is not a modifier
-    function _avatarOfCaller() private view returns (bool ok, address avatar) {
-        bytes memory returnData;
-        (ok, returnData) = msg.sender.staticcall(abi.encodeCall(IRoles.avatar, ()));
-        if (!ok || returnData.length < 32) return (false, address(0));
-        uint256 word = abi.decode(returnData, (uint256));
-        if (!_isAddress(word)) return (false, address(0));
-        // forge-lint: disable-next-line(unsafe-typecast)
-        return (true, address(uint160(word))); // upper bits checked just above
     }
 }

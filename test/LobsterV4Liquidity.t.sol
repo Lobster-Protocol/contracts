@@ -28,6 +28,8 @@ import {PoolId} from "v4-core/src/types/PoolId.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {TransientStateLibrary} from "v4-core/src/libraries/TransientStateLibrary.sol";
 import {IProxyErrors} from "../src/interfaces/IProxyErrors.sol";
+import {LobsterProxyHarness} from "./helpers/LobsterProxyHarness.sol";
+import {PoolSwapTest} from "v4-core/src/test/PoolSwapTest.sol";
 
 /// @notice A token that, the first time it is pulled with `transferFrom`, calls `target` with `attack`
 /// and records the outcome. It accepts ETH, so any ETH the proxy pays its caller reaches it and shows in
@@ -71,6 +73,8 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
     int24 constant LOWER = -600;
     int24 constant UPPER = 600;
     address constant ETH = address(0);
+    /// @dev `check`'s answer to anything but the proxy's own operation
+    bytes32 constant NOT_PROXY_CALL = "Not the proxy's call";
 
     struct Vault {
         MockSafe safe;
@@ -264,7 +268,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         for (uint256 i = 0; i < 2; i++) {
             bool zeroForOne = i == 0;
             proxy.swap{value: zeroForOne && ProxyCurrency.unwrap(key.currency0) == ETH ? 5e18 : 0}(
-                SwapCalldata.encode(block.timestamp, _batch(_v4In(key, zeroForOne, 5e18, 0)))
+                SwapCalldata.encode(vm.getBlockTimestamp(), _batch(_v4In(key, zeroForOne, 5e18, 0)))
             );
         }
         vm.stopPrank();
@@ -316,7 +320,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         vm.deal(address(a.safe), 100 ether);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.NotEnoughEthSent.selector);
-        liq.modifyLiquidityV4{value: 1 wei}(_ops(_op(nativeKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4{value: 1 wei}(_ops(_op(nativeKey, 10e18)), vm.getBlockTimestamp());
     }
 
     function test_remove_erc20_and_native() public {
@@ -537,14 +541,21 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
     /// an unregistered pool
     function test_rolesConditionAlsoRefusesUnregisteredAdds() public {
         _deregister(a, cleanKey);
+        _inFlight(a);
         bytes memory call = abi.encodeCall(
             IPoolManagerMinimal.modifyLiquidity,
             (cleanKey, ModifyLiquidityParams({tickLower: LOWER, tickUpper: UPPER, liquidityDelta: 1e18, salt: 0}), "")
         );
-        vm.prank(address(liq));
+        (bool ok, bytes memory ret) = _callAs(
+            address(liq),
+            address(a.roles),
+            abi.encodeCall(
+                a.roles.execTransactionWithRole, (address(manager), 0, call, Operation.Call, ROLE_PROXY, true)
+            )
+        );
+        assertFalse(ok, "the add went through");
         bytes32 reason = "Pool not allowed";
-        vm.expectRevert(abi.encodeWithSelector(MockRoles.ConditionViolation.selector, reason));
-        a.roles.execTransactionWithRole(address(manager), 0, call, Operation.Call, ROLE_PROXY, true);
+        assertEq(ret, abi.encodeWithSelector(MockRoles.ConditionViolation.selector, reason));
     }
 
     // ---------------------------------------------------------------------------
@@ -568,7 +579,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         // A's executor calling the proxy itself: it is not a vault, nothing is configured for it
         vm.prank(a.executor);
         vm.expectRevert(IProxyErrors.V4RolesNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), vm.getBlockTimestamp());
 
         // A's executor on B's modifier: not a module there, let alone a member
         vm.prank(a.executor);
@@ -621,7 +632,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
 
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.V4RolesNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
 
         // a modifier whose avatar and target differ is refused
         cRoles.setTarget(attacker);
@@ -639,19 +650,19 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         cRoles.setAvatar(attacker);
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.RolesModifierNotTheVaults.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
         cRoles.setAvatar(address(c));
         cRoles.setTarget(attacker);
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.RolesModifierNotTheVaults.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
 
         // Cleared
         vm.prank(address(c));
         liq.setV4Roles(address(0), bytes32(0));
         vm.prank(address(c));
         vm.expectRevert(IProxyErrors.V4RolesNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1)), vm.getBlockTimestamp());
     }
 
     /// @notice The proxy's role allows nothing beyond the two PoolManager calls, and `take` only to the
@@ -743,6 +754,43 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         _assertClean(a);
     }
 
+    /// @notice On an add, the limits cap what goes into the position. Topping up a
+    /// position that has earned fees pays those fees out at the same time, so the vault pays less net
+    /// than it deposits; the fees must not loosen the limits.
+    function test_addLimits_capTheDeposit_feesPaidOutDoNotCount() public {
+        _viaExecutor(a, _ops(_op(cleanKey, 10e18)), 0);
+        _generateFees(cleanKey);
+
+        // What adding 10e18 to this range deposits at the current price: a fresh position (another
+        // salt) has no fees, so what it pays is exactly that
+        (int256[] memory d0, int256[] memory d1) = _quoteThenRevert(_ops(_salted(_op(cleanKey, 10e18), 1)));
+        uint128 deposit0 = SafeCast.toUint128(SafeCast.toUint256(-d0[0]));
+        uint128 deposit1 = SafeCast.toUint128(SafeCast.toUint256(-d1[0]));
+
+        // Topping up the earning position deposits the same, but pays net less, by its fees
+        (int256[] memory n0, int256[] memory n1) = _quoteThenRevert(_ops(_op(cleanKey, 10e18)));
+        assertLt(-n0[0], int256(uint256(deposit0)) - 1, "no fees in currency0; test proves nothing");
+        assertLt(-n1[0], int256(uint256(deposit1)) - 1, "no fees in currency1; test proves nothing");
+
+        // One unit under the deposit is refused, although the net payment is under the limit
+        V4LiquidityOp memory topUp = _op(cleanKey, 10e18);
+        (topUp.amount0Limit, topUp.amount1Limit) = (deposit0 - 1, deposit1);
+        vm.expectRevert(IProxyErrors.TooMuchRequested.selector);
+        _asVault(a, _ops(topUp));
+        (topUp.amount0Limit, topUp.amount1Limit) = (deposit0, deposit1 - 1);
+        vm.expectRevert(IProxyErrors.TooMuchRequested.selector);
+        _asVault(a, _ops(topUp));
+
+        // Exactly the deposit passes; the amounts returned are still the net ones, fees included
+        (topUp.amount0Limit, topUp.amount1Limit) = (deposit0, deposit1);
+        vm.prank(address(a.safe));
+        (int256[] memory p0, int256[] memory p1) = liq.modifyLiquidityV4(_ops(topUp), vm.getBlockTimestamp());
+        assertEq(p0[0], n0[0], "amount0");
+        assertEq(p1[0], n1[0], "amount1");
+        assertEq(_liquidity(address(a.safe), cleanKey), 20e18);
+        _assertClean(a);
+    }
+
     function _quoteThenRevert(V4LiquidityOp[] memory ops) internal returns (int256[] memory a0, int256[] memory a1) {
         uint256 snap = vm.snapshotState();
         vm.prank(address(a.safe));
@@ -755,12 +803,12 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         vm.warp(vm.getBlockTimestamp() + 1);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.TransactionTooOld.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), block.timestamp - 1);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), vm.getBlockTimestamp() - 1);
 
         // An exit only needs a deadline of now, and no registration
         _deregister(a, cleanKey);
         vm.prank(address(a.safe));
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -10e18)), vm.getBlockTimestamp());
         assertEq(_liquidity(address(a.safe), cleanKey), 0);
     }
 
@@ -948,9 +996,59 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         );
     }
 
+    /// @dev `check` called by `sender`, with the location and size Roles passes for a condition on the
+    /// whole calldata
+    function _checkAs(
+        address sender,
+        address to,
+        uint256 value,
+        bytes memory data,
+        uint8 op
+    )
+        internal
+        returns (bool ok, bytes32 why)
+    {
+        (bool success, bytes memory ret) = _callAs(
+            sender, address(liq), abi.encodeCall(liq.check, (to, value, data, op, 4, data.length - 4, bytes12(0)))
+        );
+        require(success, "check reverted");
+        return abi.decode(ret, (bool, bytes32));
+    }
+
+    /// @dev `check` called by the vault's own modifier
     function _check(address to, uint256 value, bytes memory data, uint8 op) internal returns (bool ok, bytes32 why) {
-        vm.prank(address(a.roles));
-        return liq.check(to, value, data, op, 4, data.length - 4, bytes12(0));
+        return _checkAs(address(a.roles), to, value, data, op);
+    }
+
+    /// @dev The operation `_inFlight` set: its vault (zero before), its modifier, and whether the proxy
+    /// is making its own `modifyLiquidity` call
+    address internal inFlightVault;
+    address internal inFlightModifier;
+    bool internal inFlightModifying;
+
+    /// @dev From here on, every `_callAs` runs as if `modifyLiquidityV4` were running for `v` and making
+    /// its own `modifyLiquidity` call ({LobsterProxyHarness-callInContext}). The proxy keeps its registry
+    /// and settings.
+    function _inFlight(Vault memory v) internal {
+        _inFlight(v, true);
+    }
+
+    /// @dev Same; without `modifying`, as if the operation were between its own calls (settling)
+    function _inFlight(Vault memory v, bool modifying) internal {
+        vm.etch(address(liq), address(new LobsterProxyHarness(v3Factory, address(manager))).code);
+        (inFlightVault, inFlightModifier, inFlightModifying) = (address(v.safe), address(v.roles), modifying);
+    }
+
+    /// @dev `sender` calls `target` with `data`, inside the operation `_inFlight` set if any. The harness
+    /// writes that context and makes the call in one call: transient storage does not outlive a call the
+    /// test makes. Returns what the call returned, without reverting.
+    function _callAs(address sender, address target, bytes memory data) internal returns (bool ok, bytes memory ret) {
+        if (inFlightVault == address(0)) {
+            vm.prank(sender);
+            return target.call(data);
+        }
+        return LobsterProxyHarness(address(liq))
+            .callInContext(inFlightVault, inFlightModifier, inFlightModifying, sender, target, data);
     }
 
     function _assertVerdict(bool ok, bytes32 why, bool expectedOk, bytes32 expectedWhy) internal pure {
@@ -958,8 +1056,10 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         assertEq(why, expectedWhy, "reason");
     }
 
+    /// @notice What `check` answers the vault's own modifier in the middle of an operation
     function test_check_verdicts() public {
         address pm = address(manager);
+        _inFlight(a);
         (bool ok, bytes32 why) = _check(pm, 0, _modifyCalldata(cleanKey, 1e18), 0);
         _assertVerdict(ok, why, true, 0);
         (ok, why) = _check(pm, 0, _modifyCalldata(cleanKey, -1e18), 0);
@@ -1011,11 +1111,11 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         (ok, why) = _check(pm, 0, dirty, 0);
         _assertVerdict(ok, why, false, "Malformed calldata");
 
-        // Called by something that is not a modifier: adds have no vault to check against
-        (ok, why) = liq.check(pm, 0, good, 0, 0, 0, bytes12(0));
-        _assertVerdict(ok, why, false, "No avatar");
-        (ok, why) = liq.check(pm, 0, _modifyCalldata(nativeKey, -1), 0, 0, 0, bytes12(0));
-        _assertVerdict(ok, why, true, 0);
+        // Called by anything but the modifier of the operation in progress: refused, exits included
+        (ok, why) = _checkAs(address(this), pm, 0, good, 0);
+        _assertVerdict(ok, why, false, NOT_PROXY_CALL);
+        (ok, why) = _checkAs(address(this), pm, 0, _modifyCalldata(nativeKey, -1), 0);
+        _assertVerdict(ok, why, false, NOT_PROXY_CALL);
     }
 
     /// forge-config: default.fuzz.runs = 1024
@@ -1027,21 +1127,35 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         uint8 op,
         uint256 location,
         uint256 size,
-        bytes12 extra
+        bytes12 extra,
+        bool inFlight
     )
         public
     {
         vm.assume(caller != address(this));
-        vm.prank(caller);
-        liq.check(to, value, data, op, location, size, extra); // must not revert
+        // In flight, ask as the operation's own modifier, so arbitrary input reaches the whole decoder
+        if (inFlight) {
+            _inFlight(a);
+            caller = address(a.roles);
+        }
+        (bool success,) =
+            _callAs(caller, address(liq), abi.encodeCall(liq.check, (to, value, data, op, location, size, extra)));
+        assertTrue(success, "check reverted");
     }
 
     /// forge-config: default.fuzz.runs = 1024
     function testFuzz_check_corruptedCalldata_neverReverts(uint256 position, uint8 newByte, bool viaModifier) public {
         bytes memory data = _modifyCalldata(cleanKey, 1e18);
         data[bound(position, 0, data.length - 1)] = bytes1(newByte);
-        if (viaModifier) vm.prank(address(a.roles));
-        (bool ok,) = liq.check(address(manager), 0, data, 0, 0, 0, bytes12(0));
+        if (viaModifier) _inFlight(a);
+        (bool success, bytes memory ret) = _callAs(
+            viaModifier ? address(a.roles) : address(this),
+            address(liq),
+            abi.encodeCall(liq.check, (address(manager), 0, data, 0, 0, 0, bytes12(0)))
+        );
+        assertTrue(success, "check reverted");
+        (bool ok, bytes32 why) = abi.decode(ret, (bool, bytes32));
+        if (!viaModifier) _assertVerdict(ok, why, false, NOT_PROXY_CALL);
         // Whatever the byte, an allowed call still decodes to a hookless, registered add or an exit
         if (ok) {
             (ProxyPoolKey memory key, ModifyLiquidityParams memory params,) =
@@ -1127,7 +1241,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         _setBand(a, cleanKey, 0, 0);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceBandNotSet.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
     }
 
     function test_add_outsideBand_reverts() public {
@@ -1136,12 +1250,12 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         _setBand(a, cleanKey, tick + 1, tick + 100);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
 
         _setBand(a, cleanKey, tick - 100, tick - 1);
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
     }
 
     function test_add_bandEdgesAreInclusive() public {
@@ -1196,7 +1310,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
 
         vm.prank(address(a.safe));
         vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
-        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), block.timestamp);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 10e18)), vm.getBlockTimestamp());
 
         _setBand(a, cleanKey, moved - 100, moved + 100);
         _asVault(a, _ops(_op(cleanKey, 10e18)));
@@ -1438,5 +1552,331 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         _assertRanges(_rangesOf(a, cleanKey), _ops(_op(cleanKey, 1)), "vault A's list");
         _assertRanges(_rangesOf(b, cleanKey), _ops(_op(cleanKey, 1)), "vault B's list");
         assertEq(liq.rangesOf(b.executor, keccak256(abi.encode(cleanKey))).length, 0, "the executor got a record");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Add cooldown ({VaultSettings})
+    // ---------------------------------------------------------------------------
+
+    function _setCooldowns(Vault memory v, uint32 swapCooldown, uint32 addCooldown) internal {
+        vm.prank(address(v.safe));
+        liq.setCooldowns(swapCooldown, addCooldown);
+    }
+
+    function _lastAdd(Vault memory v) internal view returns (uint32 lastAdd) {
+        (,,, lastAdd) = liq.cooldownsOf(address(v.safe));
+    }
+
+    /// @notice A call that adds liquidity, to any number of ranges, starts the add cooldown once. Until
+    /// it runs out, any call with an adding operation waits, even one that also removes; removing and
+    /// collecting alone never wait, and the swap cooldown plays no part.
+    function test_addCooldown_v4AddsWait_removalsAndCollectsDoNot() public {
+        _setCooldowns(a, 1200, 1200);
+        uint256 t0 = vm.getBlockTimestamp();
+        _asVault(a, _ops(_op(cleanKey, 10e18), _op(cleanKey, -1200, 1200, 5e18)));
+        assertEq(_lastAdd(a), t0, "lastAdd");
+
+        // Removing and collecting run straight away
+        _asVault(a, _ops(_op(cleanKey, -5e18)));
+        _asVault(a, _ops(_op(cleanKey, 0)));
+
+        // Adding waits, alone or next to a removal, through either entry point
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.AddCooldownActive.selector);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 1e18)), t0);
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.AddCooldownActive.selector);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, -1e18), _op(cleanKey, 1e18)), t0);
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.AddCooldownActive.selector);
+        liq.modifyLiquidityV4WithRecording(_ops(_op(cleanKey, 1e18)), t0);
+
+        vm.warp(t0 + 1199);
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.AddCooldownActive.selector);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 1e18)), t0 + 1199);
+
+        // Once it has run out, the executor's add goes through, and restarts it
+        vm.warp(t0 + 1200);
+        _viaExecutor(a, _ops(_op(cleanKey, 1e18)), 0);
+        assertEq(_lastAdd(a), t0 + 1200, "lastAdd not moved on");
+        _assertClean(a);
+    }
+
+    /// @notice One vault's add cooldown never holds back another vault
+    function test_addCooldown_isPerVault() public {
+        Vault memory b = _newVault("B");
+        _setCooldowns(a, 0, 1200);
+        _asVault(a, _ops(_op(cleanKey, 10e18)));
+        _asVault(b, _ops(_op(cleanKey, 10e18)));
+        _asVault(b, _ops(_op(cleanKey, 10e18)));
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.AddCooldownActive.selector);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 1e18)), vm.getBlockTimestamp());
+    }
+
+    // ---------------------------------------------------------------------------
+    // The proxy's role serves the proxy's own operations only
+    // ---------------------------------------------------------------------------
+
+    /// @notice Outside a `modifyLiquidityV4` call, `check` refuses everything, removals and collects
+    /// included, even to the vault's own modifier; a finished call leaves nothing behind
+    function test_check_refusesOutsideAnOperation() public {
+        bytes[3] memory calls =
+            [_modifyCalldata(cleanKey, 1e18), _modifyCalldata(cleanKey, -1e18), _modifyCalldata(cleanKey, 0)];
+        for (uint256 i = 0; i < calls.length; i++) {
+            (bool ok, bytes32 why) = _check(address(manager), 0, calls[i], 0);
+            _assertVerdict(ok, why, false, NOT_PROXY_CALL);
+        }
+        _viaExecutor(a, _ops(_op(cleanKey, 1e18)), 0);
+        for (uint256 i = 0; i < calls.length; i++) {
+            (bool ok, bytes32 why) = _check(address(manager), 0, calls[i], 0);
+            _assertVerdict(ok, why, false, NOT_PROXY_CALL);
+        }
+    }
+
+    /// @notice During an operation, only the modifier it runs through gets a yes, and only while the
+    /// proxy makes its own `modifyLiquidity` call: between its calls (while it settles), even that
+    /// modifier is refused
+    function test_check_refusesTheModifierBetweenTheProxysCalls() public {
+        _inFlight(a, false);
+        bytes[3] memory calls =
+            [_modifyCalldata(cleanKey, 1e18), _modifyCalldata(cleanKey, -1e18), _modifyCalldata(cleanKey, 0)];
+        for (uint256 i = 0; i < calls.length; i++) {
+            (bool ok, bytes32 why) = _check(address(manager), 0, calls[i], 0);
+            _assertVerdict(ok, why, false, NOT_PROXY_CALL);
+        }
+        _inFlight(a); // now making its own call
+        (bool allowed, bytes32 reason) = _check(address(manager), 0, calls[0], 0);
+        _assertVerdict(allowed, reason, true, 0);
+    }
+
+    /// @notice During an operation, only the modifier it runs through gets a yes: another vault's
+    /// modifier, the vault itself or the executor are refused
+    function test_check_refusesAnyOtherCallerDuringAnOperation() public {
+        Vault memory b = _newVault("B");
+        _inFlight(a);
+        bytes memory add = _modifyCalldata(cleanKey, 1e18);
+        bytes memory remove = _modifyCalldata(cleanKey, -1e18);
+        address[3] memory others = [address(b.roles), address(a.safe), a.executor];
+        for (uint256 i = 0; i < others.length; i++) {
+            (bool ok, bytes32 why) = _checkAs(others[i], address(manager), 0, add, 0);
+            _assertVerdict(ok, why, false, NOT_PROXY_CALL);
+            (ok, why) = _checkAs(others[i], address(manager), 0, remove, 0);
+            _assertVerdict(ok, why, false, NOT_PROXY_CALL);
+        }
+        // control: the operation's own modifier
+        (bool allowed, bytes32 reason) = _check(address(manager), 0, add, 0);
+        _assertVerdict(allowed, reason, true, 0);
+    }
+
+    int24 constant PUSHED_TICK = 46080; // ~100 token1 per token0
+    int24 constant ROGUE_LOWER = PUSHED_TICK - 120;
+    int24 constant ROGUE_UPPER = PUSHED_TICK - 60;
+
+    /// @dev The attack's setup: the vault LPs, its owners set a narrow band and an add cooldown that
+    /// an add has just started, and an accomplice pushes the price far out of the band, where the proxy
+    /// refuses to add
+    function _prepareRogueAttack() internal returns (RogueProxyRoleMember.Plan memory plan, uint128 liquidity) {
+        int256 vaultLiquidity = 1000e18;
+        _viaExecutor(a, _ops(_op(cleanKey, vaultLiquidity)), 0);
+        _setBand(a, cleanKey, -120, 120);
+        _setCooldowns(a, 0, 1 days);
+        _viaExecutor(a, _ops(_salted(_op(cleanKey, 1e18), 7)), 0);
+
+        address accomplice = makeAddr("accomplice");
+        PoolSwapTest router = new PoolSwapTest(IPoolManager(address(manager)));
+        token1.mint(accomplice, 10_000e18);
+        vm.startPrank(accomplice);
+        token1.approve(address(router), type(uint256).max);
+        router.swap(
+            _v4CoreKey(address(token0), address(token1)),
+            IPoolManager.SwapParams({
+                zeroForOne: false,
+                amountSpecified: -5000e18,
+                sqrtPriceLimitX96: TickMath.getSqrtRatioAtTick(PUSHED_TICK)
+            }),
+            PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
+            ""
+        );
+        vm.stopPrank();
+        assertEq(_v4Tick(cleanKey), PUSHED_TICK);
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, ROGUE_LOWER, ROGUE_UPPER, 1e18)), vm.getBlockTimestamp());
+
+        plan = RogueProxyRoleMember.Plan({
+            key: cleanKey,
+            oldLower: LOWER,
+            oldUpper: UPPER,
+            oldLiquidity: vaultLiquidity,
+            newLower: ROGUE_LOWER,
+            newUpper: ROGUE_UPPER
+        });
+        liquidity = _liquidity(address(a.safe), cleanKey);
+    }
+
+    /// @notice A member of the proxy's role other than the proxy (here a helper contract the
+    /// owners enabled by mistake) cannot use the role. Before the fix, inside its own unlock it removed
+    /// the vault's position and re-added it right under the pushed price, out of band and during the
+    /// add cooldown, and the accomplice bought it back: the vault lost almost the whole position.
+    function test_otherMemberOfProxyRole_cannotModifyVaultLiquidity() public {
+        (RogueProxyRoleMember.Plan memory plan,) = _prepareRogueAttack();
+        RogueProxyRoleMember rogue =
+            new RogueProxyRoleMember(IPoolManager(address(manager)), a.roles, ROLE_PROXY, address(a.safe));
+        a.roles.enableModule(address(rogue));
+        a.roles.assignRole(address(rogue), ROLE_PROXY, true);
+
+        vm.expectRevert(abi.encodeWithSelector(MockRoles.ConditionViolation.selector, NOT_PROXY_CALL));
+        rogue.run(plan);
+    }
+
+    /// @notice Control for the two tests around it: had `check` said yes, the same plan would have run,
+    /// moving the vault's position out of band, during the add cooldown
+    function test_otherMemberOfProxyRole_control_planRunsIfCheckSaysYes() public {
+        (RogueProxyRoleMember.Plan memory plan, uint128 before) = _prepareRogueAttack();
+        assertGt(before, 0);
+        RogueProxyRoleMember rogue =
+            new RogueProxyRoleMember(IPoolManager(address(manager)), a.roles, ROLE_PROXY, address(a.safe));
+        a.roles.enableModule(address(rogue));
+        a.roles.assignRole(address(rogue), ROLE_PROXY, true);
+        _inFlight(a); // `check` now answers as during the proxy's own call
+
+        (bool ok, bytes memory ret) = _callAs(address(this), address(rogue), abi.encodeCall(rogue.run, (plan)));
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+        assertEq(_liquidity(address(a.safe), cleanKey), 0, "the vault's position was not removed");
+        assertGt(_liquidity(address(a.safe), cleanKey, ROGUE_LOWER, ROGUE_UPPER), 0, "no out-of-band add");
+    }
+
+    /// @notice Same, with the executor itself made a member of the proxy's role, running the attack
+    /// from its own EOA through an EIP-7702 delegation
+    function test_executorWithProxyRole_cannotModifyVaultLiquidity() public {
+        (RogueProxyRoleMember.Plan memory plan,) = _prepareRogueAttack();
+        (address executor, uint256 pk) = makeAddrAndKey("A executor");
+        assertEq(executor, a.executor);
+        RogueProxyRoleMember impl =
+            new RogueProxyRoleMember(IPoolManager(address(manager)), a.roles, ROLE_PROXY, address(a.safe));
+        a.roles.assignRole(executor, ROLE_PROXY, true);
+        vm.signAndAttachDelegation(address(impl), pk);
+
+        vm.prank(executor);
+        vm.expectRevert(abi.encodeWithSelector(MockRoles.ConditionViolation.selector, NOT_PROXY_CALL));
+        RogueProxyRoleMember(executor).run(plan);
+    }
+
+    /// @notice Mid-operation too: a member of the proxy's role that the operation hands control to is
+    /// refused. Here it is the token of the pool the vault adds to (registered against the rules, and
+    /// made a member by mistake): from inside the `transferFrom` that pays for the add, while the
+    /// PoolManager is unlocked and the context set, it tries to remove the vault's other position.
+    function test_check_refusesAMemberReenteringDuringAnOperation() public {
+        (ReenterOnTransferFrom evil, ProxyPoolKey memory evilKey) = _reentrantTokenPool();
+        _viaExecutor(a, _ops(_op(cleanKey, 10e18)), 0);
+        a.roles.enableModule(address(evil));
+        a.roles.assignRole(address(evil), ROLE_PROXY, true);
+        evil.arm(
+            address(a.roles),
+            abi.encodeCall(
+                MockRoles.execTransactionWithRoleReturnData,
+                (address(manager), 0, _modifyCalldata(cleanKey, -10e18), Operation.Call, ROLE_PROXY, true)
+            )
+        );
+
+        _viaExecutor(a, _ops(_op(evilKey, 10e18)), 50 ether);
+
+        assertEq(evil.attempts(), 1, "the token never re-entered; test proves nothing");
+        assertFalse(evil.attackSucceeded(), "the re-entrant member modified the vault's liquidity");
+        assertEq(
+            evil.attackRevertData(),
+            abi.encodeWithSelector(MockRoles.ConditionViolation.selector, NOT_PROXY_CALL),
+            "refused for an unexpected reason"
+        );
+        assertEq(_liquidity(address(a.safe), cleanKey), 10e18, "the vault's position moved");
+        assertEq(_liquidity(address(a.safe), evilKey), 10e18, "the proxy's own add did not go through");
+    }
+}
+
+/// @notice A member of the proxy's role that is not the proxy. Everything it needs is in
+/// immutables or calldata, so the same code also runs behind an EIP-7702 delegation. Inside its own
+/// unlock it uses the role to (1) remove the vault's position, (2) re-add the released token1 as a
+/// narrow range right under the pushed price, (3) take the rest to the vault (`to` == avatar), so the
+/// vault's deltas net to zero with no approval and no payment.
+contract RogueProxyRoleMember {
+    IPoolManager public immutable pm;
+    MockRoles public immutable roles;
+    bytes32 public immutable roleKey;
+    address public immutable vault;
+
+    struct Plan {
+        ProxyPoolKey key;
+        int24 oldLower;
+        int24 oldUpper;
+        int256 oldLiquidity;
+        int24 newLower;
+        int24 newUpper;
+    }
+
+    constructor(IPoolManager _pm, MockRoles _roles, bytes32 _roleKey, address _vault) {
+        (pm, roles, roleKey, vault) = (_pm, _roles, _roleKey, _vault);
+    }
+
+    function run(Plan calldata plan) external {
+        pm.unlock(abi.encode(plan));
+    }
+
+    function unlockCallback(bytes calldata data) external returns (bytes memory) {
+        require(msg.sender == address(pm), "not the PoolManager");
+        Plan memory p = abi.decode(data, (Plan));
+        address t0 = ProxyCurrency.unwrap(p.key.currency0);
+        address t1 = ProxyCurrency.unwrap(p.key.currency1);
+
+        _modifyAsVault(p.key, p.oldLower, p.oldUpper, -p.oldLiquidity);
+
+        // All token1, below the price: amount1 = L * (sqrtUpper - sqrtLower) / 2^96
+        int256 released1 = _vaultDelta(t1);
+        require(released1 > 0, "nothing released");
+        uint256 sqrtLower = TickMath.getSqrtRatioAtTick(p.newLower);
+        uint256 sqrtUpper = TickMath.getSqrtRatioAtTick(p.newUpper);
+        uint256 l = (SafeCast.toUint256(released1) << 96) / (sqrtUpper - sqrtLower);
+        l -= l / 1e6 + 1; // margin for the PoolManager rounding up
+        _modifyAsVault(p.key, p.newLower, p.newUpper, SafeCast.toInt256(l));
+
+        int256 rest0 = _vaultDelta(t0);
+        int256 rest1 = _vaultDelta(t1);
+        if (rest0 > 0) _takeToVault(t0, SafeCast.toUint256(rest0));
+        if (rest1 > 0) _takeToVault(t1, SafeCast.toUint256(rest1));
+        return "";
+    }
+
+    function _modifyAsVault(ProxyPoolKey memory key, int24 lower, int24 upper, int256 delta) internal {
+        roles.execTransactionWithRoleReturnData(
+            address(pm),
+            0,
+            abi.encodeCall(
+                IPoolManagerMinimal.modifyLiquidity,
+                (key, ModifyLiquidityParams({tickLower: lower, tickUpper: upper, liquidityDelta: delta, salt: 0}), "")
+            ),
+            Operation.Call,
+            roleKey,
+            true
+        );
+    }
+
+    function _takeToVault(address currency, uint256 amount) internal {
+        roles.execTransactionWithRole(
+            address(pm),
+            0,
+            abi.encodeCall(IPoolManagerMinimal.take, (ProxyCurrency.wrap(currency), vault, amount)),
+            Operation.Call,
+            roleKey,
+            true
+        );
+    }
+
+    function _vaultDelta(address currency) internal view returns (int256) {
+        return int256(uint256(pm.exttload(keccak256(abi.encode(vault, currency)))));
     }
 }

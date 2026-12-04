@@ -32,6 +32,11 @@ pragma solidity >=0.8.20;
 /// List each token once: parked amounts are kept per table index, so a token listed twice is two
 /// separate balances, and a HELD leg spends only what was parked under its own index.
 ///
+/// A call loops when a leg's output is a token an earlier leg spent. Such a call must leave the caller
+/// with at least as much of every token as it paid in, compared by address, or it reverts with
+/// `LossyLoop` once every leg has run ({UniswapSwapProxy-_requireNoLossOnLoop}), unless the caller
+/// turned that check off for itself ({VaultSettings-setLoopCheck}).
+///
 /// Splitting a parked token: every consumer but the last is HELD | SHARE, the last is plain HELD. A share
 /// applies to what is parked when the leg runs, not to the token's original total, so consumers at
 /// 50/30/20 are encoded as 50%, then 60% (of the remaining 50), then plain HELD. An earlier consumer that

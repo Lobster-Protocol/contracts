@@ -247,6 +247,8 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
 
     MockERC20 tokenC;
     ProxyPoolKey nativeKeyC; // ETH / tokenC, no hook
+    /// @dev ETH / token0, no hook, created only by the tests that call {_addNativeKey0}
+    ProxyPoolKey nativeKey0;
 
     HostileToken evil;
     IUniswapV3PoolMinimal evilV3Pool; // evil / token1
@@ -482,6 +484,36 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
     function _assertRevertedWithEither(bytes memory ret, bytes4 a, bytes4 b, string memory ctx) internal pure {
         bytes4 sel = _selector(ret);
         assertTrue(sel == a || sel == b, string.concat(ctx, ": unexpected revert selector 0x", vm.toString(sel)));
+    }
+
+    /// @dev The loss check on loops, modelled ({UniswapSwapProxy-_requireNoLossOnLoop}): whether a call of
+    /// `legs` loops, a leg's output being a token (by address) that an earlier leg spent
+    function _loops(SwapCalldata.Leg[] memory legs) internal pure returns (bool) {
+        for (uint256 i = 1; i < legs.length; i++) {
+            for (uint256 j = 0; j < i; j++) {
+                if (legs[j].tokenIn == legs[i].tokenOut) return true;
+            }
+        }
+        return false;
+    }
+
+    /// @dev The loss check on loops, modelled: whether a call of `legs` whose legs return `amounts` (the
+    /// call's own, or the same swaps' run one by one) leaves the caller, for some token, with less received
+    /// (outputs of non-PARK legs) than paid (inputs of non-HELD legs). A leg returns its output when exact
+    /// input and its input when exact output. Sums are per token, so the legs' order does not matter.
+    function _losesSomeToken(SwapCalldata.Leg[] memory legs, uint256[] memory amounts) internal pure returns (bool) {
+        for (uint256 t = 0; t < legs.length; t++) {
+            address token = legs[t].tokenIn; // a token nothing spends cannot be short
+            int256 net;
+            for (uint256 i = 0; i < legs.length; i++) {
+                (uint256 paid, uint256 received) =
+                    legs[i].exactOut ? (amounts[i], uint256(legs[i].amount)) : (uint256(legs[i].amount), amounts[i]);
+                if (!legs[i].held && legs[i].tokenIn == token) net -= paid.toInt256();
+                if (!legs[i].park && legs[i].tokenOut == token) net += received.toInt256();
+            }
+            if (net < 0) return true;
+        }
+        return false;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -935,15 +967,65 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         }
     }
 
+    /// @dev For two seeds in three, the user first pushes one random pool's price with a large swap of its
+    /// own (10e18 to 50e18, well inside the pool's liquidity), so that some walks that come back to their
+    /// start token are arbitrages
+    function _randomSkew(uint256 seed) internal {
+        uint256 r = uint256(keccak256(abi.encode(seed, "skew")));
+        if (r % 3 == 0) return;
+        uint8 edge = SafeCast.toUint8((r >> 8) % 5);
+        (address a, address b) = _edgeTokens(edge);
+        address tokenIn = (r >> 16) & 1 == 0 ? a : b;
+        uint128 amount = SafeCast.toUint128(bound(r >> 24, 10e18, 50e18));
+        SwapCalldata.Leg memory leg = _mkLeg(edge, tokenIn, false, false, false, amount, 0);
+        (bool ok,) = _trySwapValue(user, _legs(leg), tokenIn == ETH ? amount : 0);
+        assertTrue(ok, "the skewing swap reverted");
+    }
+
+    /// @dev The walk `legs` run one call per leg, each later leg paying from the caller exactly what the
+    /// leg before it delivered, so the pools see the same swaps as in one call. Returns each leg's amount
+    /// as the call would. Single-leg calls never loop.
+    function _walkOneByOne(SwapCalldata.Leg[] memory legs) internal returns (uint256[] memory amounts) {
+        amounts = new uint256[](legs.length);
+        uint256 delivered;
+        for (uint256 i = 0; i < legs.length; i++) {
+            // A copy of legs[i] without PARK or HELD
+            SwapCalldata.Leg memory leg = abi.decode(abi.encode(legs[i]), (SwapCalldata.Leg));
+            (leg.park, leg.held) = (false, false);
+            if (i > 0) leg.amount = SafeCast.toUint128(delivered);
+            (bool ok, bytes memory ret) = _trySwapValue(user, _legs(leg), leg.tokenIn == ETH ? leg.amount : 0);
+            assertTrue(ok, "a leg of the walk reverted on its own");
+            amounts[i] = abi.decode(ret, (uint256[]))[0];
+            delivered = leg.exactOut ? leg.amount : amounts[i];
+        }
+    }
+
     /// @notice Any successful route over the five-pool graph leaves the proxy holding zero of every
-    /// token and zero ETH, and never touches an outsider or the attacker.
+    /// token and zero ETH, and never touches an outsider or the attacker. The routes are random walks from
+    /// random prices, and a walk that comes back to a token it spent is a loop: the same swaps run one by
+    /// one say whether it loses some token. If it does, the call reverts LossyLoop and nothing moves;
+    /// otherwise (no loop, or an arbitrage) it runs, returns what the swaps one by one returned, and the
+    /// proxy ends empty.
     function testFuzz_ledger_proxyEndsEmptyAfterAnyRoute(uint256 seed) public {
+        _randomSkew(seed);
         SwapCalldata.Leg[] memory legs = _randomRoute(seed);
 
-        uint256[16] memory before = _snapshot();
-        (bool ok,) = _trySwap(user, legs);
+        uint256 snap = vm.snapshotState();
+        uint256[] memory oneByOne = _walkOneByOne(legs);
+        assertTrue(vm.revertToState(snap), "one-by-one run not rewound");
+        bool lossyLoop = _loops(legs) && _losesSomeToken(legs, oneByOne);
 
-        assertTrue(ok, "a valid route over the graph reverted");
+        uint256[16] memory before = _snapshot();
+        (bool ok, bytes memory ret) = _trySwap(user, legs);
+
+        if (lossyLoop) {
+            assertFalse(ok, "a route that loops and loses ran");
+            assertEq(ret, abi.encodeWithSelector(IProxyErrors.LossyLoop.selector), "a losing loop: not LossyLoop");
+            _assertSnapshotEq(_snapshot(), before, "a losing loop");
+        } else {
+            assertTrue(ok, "a valid route over the graph reverted");
+            assertEq(abi.decode(ret, (uint256[])), oneByOne, "the route returned other than its swaps one by one");
+        }
         _assertProxyEmpty();
         // user is the only account that may have moved; everyone else is untouched
         assertEq(token1.balanceOf(attacker), before[10], "route touched the attacker (token1)");
@@ -953,19 +1035,55 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         assertEq(token1.balanceOf(outsider), before[14], "route touched an outsider (token1)");
     }
 
+    /// @notice A successful route that parks a token, spends it and parks it again under the same index,
+    /// which {testFuzz_ledger_proxyEndsEmptyAfterAnyRoute} now reaches only on rare arbitrage walks: a walk
+    /// that comes back to a token it spent and loses reverts (LossyLoop). After the user makes token1
+    /// dearer on V4, the two-round arbitrage [V3 token0->token1 PARK][V4 token1->token0 HELD PARK]
+    /// [V3 token0->token1 HELD PARK][V4 token1->token0 HELD] hands token1 to the PoolManager twice, and
+    /// token0, which the call spent, is parked as credit and spent by a V3 leg. The call loops and gains
+    /// token0, so it runs: it returns what the same swaps return one by one, the user gets its token0 back
+    /// with the profit and no other tracked balance moves, and the proxy ends empty.
+    function test_ledger_tokenParkedTwiceInAnArbitrage_proxyEndsEmpty() public {
+        (bool ok,) = _trySwap(user, _legs(_mkLeg(E_V4_01, address(token0), false, false, false, 100e18, 0)));
+        assertTrue(ok, "the skewing swap reverted");
+        SwapCalldata.Leg[] memory legs = new SwapCalldata.Leg[](4);
+        legs[0] = _mkLeg(E_V3_01, address(token0), false, true, false, 5e18, 0);
+        legs[1] = _mkLeg(E_V4_01, address(token1), false, true, true, 0, 0);
+        legs[2] = _mkLeg(E_V3_01, address(token0), false, true, true, 0, 0);
+        legs[3] = _mkLeg(E_V4_01, address(token1), false, false, true, 0, 0);
+
+        uint256 snap = vm.snapshotState();
+        uint256[] memory oneByOne = _walkOneByOne(legs);
+        assertTrue(vm.revertToState(snap), "one-by-one run not rewound");
+        assertTrue(_loops(legs), "fixture: the route does not loop");
+        assertFalse(_losesSomeToken(legs, oneByOne), "fixture: the route is not an arbitrage");
+        assertGt(oneByOne[3], 5e18, "fixture: the route makes no profit");
+
+        uint256[16] memory expected = _snapshot();
+        expected[0] = expected[0] - 5e18 + oneByOne[3];
+        bytes memory ret;
+        (ok, ret) = _trySwap(user, legs);
+        assertTrue(ok, "a two-round arbitrage reverted");
+        assertEq(abi.decode(ret, (uint256[])), oneByOne, "the route returned other than its swaps one by one");
+        _assertSnapshotEq(_snapshot(), expected, "two-round arbitrage");
+        _assertProxyEmpty();
+    }
+
     /// @notice A V3 output consumed by a later V4 leg is paid straight to the PoolManager: it is never
     /// transferred to the proxy, so TO_MANAGER routing leaves nothing in the proxy mid-call.
     function test_ledger_toManagerOutputNeverEntersProxy() public {
-        // [V3 token1->evil PARK] (evil handed to the PoolManager) [V4 evil->token1 HELD]
-        SwapCalldata.Leg memory leg0 = _v3In(address(token1), address(evil), 1e18, 0);
+        // [V3 token0->token1 PARK] (token1 handed to the PoolManager) [V4 token1->ETH HELD]. The V4 leg
+        // sells for ETH, not back for token0: a token an earlier leg spent coming back would make the call
+        // a loop that loses its fees (LossyLoop).
+        SwapCalldata.Leg memory leg0 = _v3In(address(token0), address(token1), 1e18, 0);
         leg0.park = true;
-        SwapCalldata.Leg memory leg1 = _v4In(evilV4Key, _evilLtToken1(), 0, 0); // evil -> token1
+        SwapCalldata.Leg memory leg1 = _v4In(nativeKey, false, 0, 0); // token1 -> ETH
         leg1.held = true;
 
-        // evil is never transferred into the proxy: the pool pays it to the PoolManager, and the V4
+        // token1 is never transferred into the proxy: the pool pays it to the PoolManager, and the V4
         // leg spends it from PoolManager credit (no transfer at all)
-        vm.expectCall(address(evil), abi.encodeWithSelector(HostileToken.transfer.selector, address(proxy)), 0);
-        vm.expectCall(address(evil), abi.encodeWithSelector(HostileToken.transferFrom.selector, address(proxy)), 0);
+        vm.expectCall(address(token1), abi.encodeWithSelector(token1.transfer.selector, address(proxy)), 0);
+        vm.expectCall(address(token1), abi.encodeWithSelector(token1.transferFrom.selector, address(proxy)), 0);
 
         (bool ok,) = _trySwap(user, _legs(leg0, leg1));
         assertTrue(ok, "TO_MANAGER route reverted");
@@ -1009,10 +1127,11 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
     /// @notice A HELD V3 leg whose input is fully covered by PoolManager credit pays with a single
     /// `take` and makes no transfer of its own: the only token1 transfer in the call is the take.
     function test_zeroGuard_heldV3FromCredit_makesNoProxyTransfer() public {
-        // [V4 token0->token1 PARK] parks token1 as PoolManager credit; [V3 token1->token0 HELD] spends it
+        // [V4 token0->token1 PARK] parks token1 as PoolManager credit; [V3 token1->tokenC HELD] spends it.
+        // It sells on for tokenC: back for token0 would be a loop that loses its fees (LossyLoop).
         SwapCalldata.Leg memory leg0 = _v4In(cleanKey, true, _u128(1e18), 0); // token0 -> token1
         leg0.park = true;
-        SwapCalldata.Leg memory leg1 = _v3In(address(token1), address(token0), 0, 0); // token1 -> token0
+        SwapCalldata.Leg memory leg1 = _v3In(address(token1), address(tokenC), 0, 0); // token1 -> tokenC
         leg1.held = true;
 
         // Exactly one take (the HELD input, paid from credit) and exactly one token1 transfer (that
@@ -1028,10 +1147,11 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
     /// @notice A HELD V3 leg whose input sits in the proxy (parked by an earlier V3 leg) pays with a
     /// plain transfer and makes no PoolManager take at all.
     function test_zeroGuard_heldV3FromProxy_makesNoTake() public {
-        // [V3 token0->token1 PARK] keeps token1 in the proxy (next consumer is V3); [V3 token1->token0 HELD]
+        // [V3 token0->token1 PARK] keeps token1 in the proxy (next consumer is V3); [V3 token1->tokenC HELD]
+        // (on to tokenC: back to token0 would be a loop that loses its fees, LossyLoop)
         SwapCalldata.Leg memory leg0 = _v3In(address(token0), address(token1), 1e18, 0);
         leg0.park = true;
-        SwapCalldata.Leg memory leg1 = _v3In(address(token1), address(token0), 0, 0);
+        SwapCalldata.Leg memory leg1 = _v3In(address(token1), address(tokenC), 0, 0);
         leg1.held = true;
 
         // No V4 leg -> no unlock -> no PoolManager take anywhere in the call
@@ -1244,16 +1364,18 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         _assertProxyHoldsOnlyEth(10e18);
     }
 
-    /// @notice Only the native legs the caller pays draw on its msg.value. In [V4 ETH->token1 1e18]
-    /// [V4 token1->ETH 1e18 PARK][V4 ETH->tokenC HELD][V4 ETH->tokenC 1e18], the HELD leg spends the ETH
-    /// the call parked: 2e18 - 1 reverts NotEnoughEthSent at the last leg, and 2e18 is exactly enough, with
-    /// no change. The 7e18 force-fed to the proxy is untouched either way.
+    /// @notice Only the native legs the caller pays draw on its msg.value. In [V4 token1->ETH 1e18 PARK]
+    /// [V4 ETH->tokenC 1e18][V4 ETH->tokenC HELD][V4 ETH->tokenC 1e18], the HELD leg, between two legs paid
+    /// from msg.value, spends the ETH the call parked: 2e18 - 1 reverts NotEnoughEthSent at the last leg,
+    /// and 2e18 is exactly enough, with no change. The 7e18 force-fed to the proxy is untouched either way.
+    /// The sell comes first: after a paid native leg, as in [V4 ETH->token1 1e18] then the same sell, the
+    /// ETH it parks would come back to a call that spent ETH, a loop that loses (LossyLoop).
     function test_native_heldNativeLegDrawsNothingFromMsgValue() public {
         vm.deal(address(proxy), 7e18);
         SwapCalldata.Leg[] memory legs = new SwapCalldata.Leg[](4);
-        legs[0] = _v4In(nativeKey, true, _u128(1e18), 0); // ETH -> token1, from msg.value
-        legs[1] = _v4In(nativeKey, false, _u128(1e18), 0); // token1 -> ETH, parked as credit
-        legs[1].park = true;
+        legs[0] = _v4In(nativeKey, false, _u128(1e18), 0); // token1 -> ETH, parked as credit
+        legs[0].park = true;
+        legs[1] = _v4In(nativeKeyC, true, _u128(1e18), 0); // ETH -> tokenC, from msg.value
         legs[2] = _v4In(nativeKeyC, true, 0, 0); // ETH -> tokenC, from that credit
         legs[2].held = true;
         legs[3] = _v4In(nativeKeyC, true, _u128(1e18), 0); // ETH -> tokenC, from msg.value
@@ -1265,6 +1387,17 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         assertTrue(ok, "the paid native legs' exact total reverted");
         assertEq(user.balance, ethBefore - 2e18, "the HELD native leg drew on msg.value, or change was sent");
         _assertProxyHoldsOnlyEth(7e18);
+
+        // A paid native leg before the sell: the parked ETH comes back, and the caller is paid none of it
+        SwapCalldata.Leg[] memory paidFirst = new SwapCalldata.Leg[](4);
+        paidFirst[0] = _v4In(nativeKey, true, _u128(1e18), 0); // ETH -> token1, from msg.value
+        (paidFirst[1], paidFirst[2], paidFirst[3]) = (legs[0], legs[2], legs[3]);
+        uint256[16] memory before = _snapshot();
+        bytes memory ret;
+        (ok, ret) = _trySwapValue(user, paidFirst, 2e18);
+        assertFalse(ok, "a native leg's ETH came back to the call at a loss");
+        assertEq(ret, abi.encodeWithSelector(IProxyErrors.LossyLoop.selector), "not LossyLoop");
+        _assertSnapshotEq(_snapshot(), before, "paid native leg before the sell");
     }
 
     /// @dev One native-input V4 leg paid from msg.value, ETH -> token1 or ETH -> tokenC, exact input or
@@ -1276,9 +1409,20 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         return (r >> 1) & 1 == 0 ? _v4In(key, true, amount, 0) : _v4Out(key, true, amount, type(uint128).max);
     }
 
+    /// @dev Creates {nativeKey0}, an ETH / token0 pool with the native pools' liquidity, registered for the
+    /// user. No leg but the native credit round trip's sell trades on it.
+    function _addNativeKey0() internal {
+        PoolKey memory k0 = _v4CoreKey(ETH, address(token0));
+        manager.initialize(k0, SQRT_PRICE_1_1);
+        _addV4Liquidity(k0, 10_000e18);
+        nativeKey0 = _toProxyKey(k0);
+        _allow(user, proxy.v4Key(nativeKey0), SWAP);
+    }
+
     /// @dev 1-4 native-input legs paid from msg.value, rotated among an optional ERC20 V3 leg that spends
-    /// no ETH, and optionally wrapped in a native credit round trip, [V4 token1->ETH PARK] then, later,
-    /// [V4 ETH->tokenC HELD]: a native leg paid from what the call parked, never from msg.value
+    /// no ETH, and optionally wrapped in a native credit round trip, [V4 token0->ETH PARK] (on
+    /// {nativeKey0}, which {_addNativeKey0} must have created) then, later, [V4 ETH->tokenC HELD]: a native
+    /// leg paid from what the call parked, never from msg.value
     function _randomNativeRoute(uint256 seed) internal view returns (SwapCalldata.Leg[] memory legs) {
         uint256 natives = bound(seed, 1, 4);
         bool withV3 = (seed >> 8) & 1 == 1;
@@ -1292,7 +1436,7 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         }
         if (!withCredit) return mid;
 
-        SwapCalldata.Leg memory sell = _v4In(nativeKey, false, _u128(1e18), 0); // token1 -> ETH, parked
+        SwapCalldata.Leg memory sell = _v4In(nativeKey0, false, _u128(1e18), 0); // token0 -> ETH, parked
         sell.park = true;
         SwapCalldata.Leg memory spend = _v4In(nativeKeyC, true, 0, 0); // ETH -> tokenC, from that credit
         spend.held = true;
@@ -1305,6 +1449,17 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
             else if (at == heldAt) legs[at] = spend;
             else legs[at] = mid[next++];
         }
+    }
+
+    /// @dev `legs`, which have one PARK leg, with that leg moved first and the others in order
+    function _parkedLegFirst(SwapCalldata.Leg[] memory legs) internal pure returns (SwapCalldata.Leg[] memory moved) {
+        moved = new SwapCalldata.Leg[](legs.length);
+        uint256 next = 1;
+        for (uint256 i = 0; i < legs.length; i++) {
+            if (legs[i].park) moved[0] = legs[i];
+            else moved[next++] = legs[i];
+        }
+        require(next == legs.length, "not exactly one PARK leg");
     }
 
     /// @dev The native input `legs` paid from msg.value, given the call's returned amounts: an exact-input
@@ -1328,9 +1483,19 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
     /// msg.value and a random force-fed balance: the native input is measured where it lands, the
     /// PoolManager, and matches what the legs report; a call sent at least that runs and costs the caller
     /// exactly that; a call sent less reverts NotEnoughEthSent and costs nothing; and the proxy holds the
-    /// force-fed amount after every call.
+    /// force-fed amount after every call. A paid native leg before the parking sell makes the call a loop
+    /// (the parked ETH comes back to a call that spent ETH) that loses: sent less than its native input it
+    /// still reverts NotEnoughEthSent, sent enough it reverts LossyLoop, costing nothing either way, and
+    /// the budget is checked on the same legs with the sell moved first.
     function testFuzz_native_budgetIsTheCallersMsgValueOnly(uint256 seed, uint256 value, uint256 forceFed) public {
+        _addNativeKey0();
         SwapCalldata.Leg[] memory legs = _randomNativeRoute(seed);
+        // With the sell first, the same legs do not loop and pay exactly the same native input: the sell
+        // trades on a pool no other leg touches, so it parks the same ETH wherever it runs and moves no
+        // price another leg trades at
+        bool loops = _loops(legs);
+        SwapCalldata.Leg[] memory sellFirst = loops ? _parkedLegFirst(legs) : legs;
+        assertFalse(_loops(sellFirst), "the route with its sell first still loops");
         forceFed = bound(forceFed, 0, 1_000_000e18);
         vm.deal(address(proxy), forceFed);
         vm.deal(user, 1000e18);
@@ -1339,21 +1504,36 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         uint256 snap = vm.snapshotState();
         uint256 userEth = user.balance;
         uint256 managerEth = address(manager).balance;
-        (bool ok, bytes memory ret) = _trySwapValue(user, legs, 100e18);
+        (bool ok, bytes memory ret) = _trySwapValue(user, sellFirst, 100e18);
         assertTrue(ok, "a valid native route reverted");
+        uint256[] memory amounts = abi.decode(ret, (uint256[]));
         assertGe(address(manager).balance, managerEth, "funded run: the PoolManager paid out ETH");
         uint256 need = address(manager).balance - managerEth;
         assertGt(need, 0, "the route has no native input: the test proves nothing");
-        assertEq(need, _nativePaidFromValue(legs, abi.decode(ret, (uint256[]))), "PoolManager got other ETH");
+        assertEq(need, _nativePaidFromValue(sellFirst, amounts), "PoolManager got other ETH");
         assertEq(user.balance, userEth - need, "funded run: the caller paid other than its native input");
         _assertProxyHoldsOnlyEth(forceFed);
         assertTrue(vm.revertToState(snap), "funded run not rewound");
+        bool lossyLoop = loops && _losesSomeToken(sellFirst, amounts);
 
         // msg.value: one wei short, exactly enough, or anywhere up to twice the need
         uint256 mode = (seed >> 128) % 4;
         if (mode == 0) value = need - 1;
         else if (mode == 1) value = need;
         else value = bound(value, 0, 2 * need);
+
+        if (lossyLoop) {
+            userEth = user.balance;
+            managerEth = address(manager).balance;
+            (ok, ret) = _trySwapValue(user, legs, value);
+            assertFalse(ok, "a native route that loops and loses ran");
+            bytes4 expected = value >= need ? IProxyErrors.LossyLoop.selector : IProxyErrors.NotEnoughEthSent.selector;
+            assertEq(ret, abi.encodeWithSelector(expected), "a losing loop: wrong error");
+            assertEq(user.balance, userEth, "a losing loop cost the caller ETH");
+            assertEq(address(manager).balance, managerEth, "a losing loop paid the PoolManager");
+            _assertProxyHoldsOnlyEth(forceFed);
+            legs = sellFirst; // the budget below is checked on the same legs with the sell first
+        }
 
         userEth = user.balance;
         managerEth = address(manager).balance;
@@ -1608,7 +1788,9 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
 
     /// @dev The victim's route, one of everything a swap unlock carries: [V3 token0->token1 PARK], its
     /// output handed to the PoolManager (TO_MANAGER), [V4 token1->ETH HELD PARK] parking ETH,
-    /// [V4 ETH->tokenC HELD] spending it, and [V4 ETH->token1 0.5e18] paid from msg.value
+    /// [V4 ETH->tokenC HELD] spending it, and [V4 ETH->tokenC 0.5e18] paid from msg.value. The paid leg
+    /// buys tokenC: buying token1, which an earlier leg spent, would make the call a loop that loses
+    /// (LossyLoop).
     function _victimRoute() internal view returns (SwapCalldata.Leg[] memory legs) {
         legs = new SwapCalldata.Leg[](4);
         legs[0] = _v3In(address(token0), address(token1), 1e18, 0);
@@ -1618,7 +1800,7 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         legs[1].park = true;
         legs[2] = _v4In(nativeKeyC, true, 0, 0); // ETH -> tokenC
         legs[2].held = true;
-        legs[3] = _v4In(nativeKey, true, _u128(0.5e18), 0); // ETH -> token1
+        legs[3] = _v4In(nativeKeyC, true, _u128(0.5e18), 0); // ETH -> tokenC
     }
 
     /// @dev The victim's route as a swap unlock with `word1`, TO_MANAGER on its V3 leg as the proxy sets it
@@ -1723,11 +1905,13 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         uint256 ethBefore = user.balance;
         uint256 tokenCBefore = tokenC.balanceOf(user);
 
-        (bool ok,) = _trySwapValue(user, _victimRoute(), 1e18);
+        (bool ok, bytes memory ret) = _trySwapValue(user, _victimRoute(), 1e18);
 
         assertTrue(ok, "the victim's own route reverted");
+        uint256[] memory amounts = abi.decode(ret, (uint256[]));
         assertEq(user.balance, ethBefore - 0.5e18, "the native leg's input or the change is wrong");
-        assertGt(tokenC.balanceOf(user), tokenCBefore, "the HELD native leg delivered nothing");
+        assertGt(amounts[2], 0, "the HELD native leg delivered nothing");
+        assertEq(tokenC.balanceOf(user), tokenCBefore + amounts[2] + amounts[3], "the user's tokenC is off");
         _assertProxyEmpty();
     }
 
@@ -1894,34 +2078,58 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         assertFalse(ok, "one HELD leg spent both indices");
         assertEq(_selector(ret), IProxyErrors.FundsLeftInProxy.selector, "not FundsLeftInProxy");
 
+        // Each index spent by its own HELD leg. The HELD legs are V3, as above, so both amounts stay parked
+        // in the proxy, and they sell token1 on for tokenC: selling it back for token0 would bring token0
+        // back at a loss, which the loss check on loops refuses (LossyLoop).
+        bytes memory tableC = bytes.concat(
+            _header(SafeCast.toUint32(vm.getBlockTimestamp()), 4),
+            bytes20(address(token0)),
+            bytes20(address(token1)),
+            bytes20(address(token1)),
+            bytes20(address(tokenC))
+        );
         uint256 t0 = token0.balanceOf(user);
+        uint256 tC = tokenC.balanceOf(user);
         (ok, ret) = _trySwapRaw(
-            user, bytes.concat(table, parkUnder1, parkUnder2, _heldV3LegBytes(1, 0), _heldV3LegBytes(2, 0))
+            user, bytes.concat(tableC, parkUnder1, parkUnder2, _heldV3LegBytes(1, 3), _heldV3LegBytes(2, 3))
         );
         assertTrue(ok, "spending each index from its own HELD leg reverted");
         uint256[] memory amounts = abi.decode(ret, (uint256[]));
-        assertEq(token0.balanceOf(user), t0 - 2e18 + amounts[2] + amounts[3], "the user's token0 is off");
+        assertEq(token0.balanceOf(user), t0 - 2e18, "the user's token0 is off");
+        assertEq(tokenC.balanceOf(user), tC + amounts[2] + amounts[3], "the user's tokenC is off");
         _assertProxyEmpty();
+
+        // The original round trip back to token0 is a loop that loses its fees
+        (ok, ret) = _trySwapRaw(
+            user, bytes.concat(table, parkUnder1, parkUnder2, _heldV3LegBytes(1, 0), _heldV3LegBytes(2, 0))
+        );
+        assertFalse(ok, "a losing round trip ran");
+        assertEq(_selector(ret), IProxyErrors.LossyLoop.selector, "not LossyLoop");
     }
 
     /// @notice KNOWN BEHAVIOUR (UniswapSwapProxy): a V3 output parked in the proxy is recorded as the
     /// pool reports it. With a token that delivers less into the proxy than out of it (a fee on
     /// transfers to the proxy only), the HELD leg pays the next pool the reported amount out of the
     /// proxy's balance: with nothing else there the call reverts, and with tokens sent to the proxy
-    /// outside any call, which belong to no one, exactly the fee comes out of them.
+    /// outside any call, which belong to no one, exactly the fee comes out of them. The token is bought
+    /// with token1 and sold on for token0, from two pools: sold back for token1, the call would be a loop
+    /// that loses its fees (LossyLoop).
     function test_limit_inboundTaxedToken_handOffDrawsTheFeeFromStrays() public {
         InboundTaxedToken tax = new InboundTaxedToken();
         tax.mint(address(this), 100_000e18);
         assertTrue(tax.approve(address(proxy), type(uint256).max));
-        IUniswapV3FactoryMinimal(v3Factory).createPool(address(tax), address(token1), FEE);
-        _v3PoolFor(address(tax), address(token1)).initialize(SQRT_PRICE_1_1);
-        _mintV3(address(tax), address(token1));
-        _allow(user, proxy.v3Key(address(_v3PoolFor(address(tax), address(token1)))), SWAP);
+        address[2] memory pairs = [address(token1), address(token0)];
+        for (uint256 i = 0; i < pairs.length; i++) {
+            IUniswapV3FactoryMinimal(v3Factory).createPool(address(tax), pairs[i], FEE);
+            _v3PoolFor(address(tax), pairs[i]).initialize(SQRT_PRICE_1_1);
+            _mintV3(address(tax), pairs[i]);
+            _allow(user, proxy.v3Key(address(_v3PoolFor(address(tax), pairs[i]))), SWAP);
+        }
         tax.setTax(address(proxy), 100); // 1%, on transfers into the proxy only
 
         SwapCalldata.Leg memory buy = _v3In(address(token1), address(tax), 1e18, 0);
         buy.park = true;
-        SwapCalldata.Leg memory sell = _v3In(address(tax), address(token1), 0, 0);
+        SwapCalldata.Leg memory sell = _v3In(address(tax), address(token0), 0, 0);
         sell.held = true;
 
         (bool ok, bytes memory ret) = _trySwap(user, _legs(buy, sell));
@@ -1943,7 +2151,9 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
     /// rest of the call without paying until later in it. Here its first transfer front-runs the vault's
     /// V4 leg with an unpaid swap and its second closes the position at a profit: without a bound the
     /// vault gets less. The vault's protection is the leg's bound: with it set to the unattacked output,
-    /// the same attack reverts the call (TooLittleReceived) and the attacker gets nothing.
+    /// the same attack reverts the call (TooLittleReceived) and the attacker gets nothing. Both transfers
+    /// are deliveries of the token to the vault: had the vault paid it in one leg and got it back in
+    /// another, the call would be a loop that loses (LossyLoop).
     function test_limit_hookTokenInsideTheUnlock_isStoppedByTheLegsBound() public {
         ScheduledHookToken hooked = new ScheduledHookToken();
         hooked.mint(address(this), 100_000e18);
@@ -1951,9 +2161,6 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         IUniswapV3FactoryMinimal(v3Factory).createPool(address(hooked), address(token1), FEE);
         _v3PoolFor(address(hooked), address(token1)).initialize(SQRT_PRICE_1_1);
         _mintV3(address(hooked), address(token1));
-        hooked.mint(user, 100e18);
-        vm.prank(user);
-        assertTrue(hooked.approve(address(proxy), type(uint256).max));
         _allow(user, proxy.v3Key(address(_v3PoolFor(address(hooked), address(token1)))), SWAP);
 
         PoolManagerSandwicher sandwicher = new PoolManagerSandwicher(manager);
@@ -1966,10 +2173,10 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
         payloads[0] = abi.encodeCall(PoolManagerSandwicher.frontRun, (100e18));
         payloads[1] = abi.encodeCall(PoolManagerSandwicher.backRun, ());
 
-        // hooked -> token1 (the vault pays hooked: first hook), the victim V4 leg token1 -> token0, then
-        // token1 -> hooked (the pool delivers hooked: second hook)
+        // token1 -> hooked (the pool delivers hooked: first hook), the victim V4 leg token1 -> token0, then
+        // token1 -> hooked again (second hook)
         SwapCalldata.Leg[] memory legs = _legs(
-            _v3In(address(hooked), address(token1), 1e18, 0),
+            _v3In(address(token1), address(hooked), 1e18, 0),
             _v4In(cleanKey, false, 100e18, 0),
             _v3In(address(token1), address(hooked), 1e17, 0)
         );

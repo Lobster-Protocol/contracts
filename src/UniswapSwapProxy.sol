@@ -5,6 +5,7 @@ import {IUniswapV3SwapCallback} from "./interfaces/uniswapV3/IUniswapV3SwapCallb
 import {UniswapV3ProxyBase} from "./base/UniswapV3ProxyBase.sol";
 import {PoolManagerBase} from "./base/PoolManagerBase.sol";
 import {PoolRegistry} from "./base/PoolRegistry.sol";
+import {VaultSettings} from "./base/VaultSettings.sol";
 import {SwapFlags} from "./libraries/SwapFlags.sol";
 import {PoolAddress} from "./libraries/uniswapV3/PoolAddress.sol";
 
@@ -16,7 +17,11 @@ import {PoolAddress} from "./libraries/uniswapV3/PoolAddress.sol";
 /// leg. Each leg's pool must be registered for the caller with `PERMISSION_SWAP` and
 /// a price band set ({PoolRegistry}), checked for every leg before anything runs; and the pool's tick
 /// must be inside that band both before and after the leg runs. A swap moves the price one way only,
-/// so a price inside the band at both ends means the whole leg executed inside it.
+/// so a price inside the band at both ends means the whole leg executed inside it. A call that loops (a
+/// leg's output is a token an earlier leg spent) must also leave the caller with at least as much of
+/// every token as it paid in ({_requireNoLossOnLoop}): an arbitrage passes, while churning a pool's fee or
+/// buying high in one pool to sell low in another, inside one call, reverts. The check is on by default;
+/// a vault can turn it off for itself ({VaultSettings}).
 /// @dev ONE UNLOCK. When a call has a V4 leg, the whole call, V3 legs included, runs inside a single
 /// PoolManager unlock, and the PoolManager is the proxy's bank for parked funds:
 /// - a parked V4 output is credit in the PoolManager and is never transferred;
@@ -51,6 +56,9 @@ import {PoolAddress} from "./libraries/uniswapV3/PoolAddress.sol";
 ///   proxy than out of it (a fee on one direction only) can make a hand-off out of the proxy, to a V3
 ///   pool or to the PoolManager, draw the difference from tokens of its own sent to the proxy outside a
 ///   call;
+/// - the loss check on loops counts what the pools report, not balances: a token that delivers less
+///   than reported (fee-on-transfer, unsupported) can let a loop pass that really lost that difference.
+///   It also looks at one call only: a round trip split over two calls is not a loop;
 /// - a HELD leg's input follows what is parked, but its bound is an absolute amount: if an earlier
 ///   consumer of a token stops at its price limit, a later one spends more against the same minimum, and
 ///   then only its band limits the price. So an earlier consumer with a price limit needs a real bound,
@@ -61,7 +69,13 @@ import {PoolAddress} from "./libraries/uniswapV3/PoolAddress.sol";
 ///   register only tokens whose transfers run no outside code, and give every leg a real bound. For the
 ///   same reason, a token whose own transfer opens a PoolManager unlock cannot be traded in such a call
 ///   (only in a V3-only one).
-abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolRegistry, IUniswapV3SwapCallback {
+abstract contract UniswapSwapProxy is
+    UniswapV3ProxyBase,
+    PoolManagerBase,
+    PoolRegistry,
+    VaultSettings,
+    IUniswapV3SwapCallback
+{
     /// @dev keccak256("lobster.proxy.expectedPool") - 1
     uint256 private constant EXPECTED_POOL_SLOT = 0x81f6439a152a2e49b796da8b15878f81ed1ae1f01d0b6a0484a086a9ad2b2e80;
 
@@ -83,6 +97,10 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         uint256 legs;
         /// @dev Some leg parks or spends parked funds
         bool usesLedger;
+        /// @dev The call must pass {_requireNoLossOnLoop}. {_prepare} sets it when the call loops (some leg's
+        /// output is a token an earlier leg spent); {swap} clears it when the vault turned the check off
+        /// ({VaultSettings}), and the call then runs like one that does not loop.
+        bool checkLoss;
         uint256[] words;
     }
 
@@ -113,6 +131,15 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         uint256 value;
     }
 
+    /// @dev What the caller itself paid into, and got out of, the current call, per token index: the
+    /// inputs of {_requireNoLossOnLoop}. Kept only for a call that must pass it ({Plan}).
+    struct Flows {
+        /// @dev Paid by the caller: every leg's input except a HELD leg's
+        uint256[] paid;
+        /// @dev Delivered to the caller: every leg's output except a PARK leg's
+        uint256[] received;
+    }
+
     /// @notice Runs the swap legs encoded in `data` ({SwapFlags}), in order, for the caller
     /// @dev Payable for native-ETH input on V4 legs, which is paid from msg.value only; what is left of
     /// msg.value is refunded to the caller.
@@ -121,6 +148,9 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         // What the proxy held before msg.value arrived: no leg may spend it
         uint256 heldBefore = address(this).balance - msg.value;
         (Plan memory plan, bool anyV4) = _prepare(data);
+        // Applies the vault's settings: a call that loops must pass {_requireNoLossOnLoop} unless the vault
+        // turned the check off, and only a call that does not have to counts against its swap cooldown
+        plan.checkLoss = _admitSwap(msg.sender, plan.checkLoss);
         if (anyV4) {
             // The callback returns the amounts as raw words ({_swapCallback}): reinterpret them in place
             bytes memory words = POOL_MANAGER.unlock(_unlockPayload(data, plan, msg.value));
@@ -150,8 +180,10 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         assembly ("memory-safe") {
             calldatacopy(add(words, 0x20), add(payload.offset, 0x40), wordsSize)
         }
-        Plan memory plan = Plan({legs: legs, usesLedger: valueAndLedger & 1 != 0, words: words});
-        uint256[] memory amounts = _execute(payload[64 + wordsSize:], plan, vault, valueAndLedger >> 1);
+        Plan memory plan = Plan({
+            legs: legs, usesLedger: valueAndLedger & 1 != 0, checkLoss: valueAndLedger >> 255 != 0, words: words
+        });
+        uint256[] memory amounts = _execute(payload[64 + wordsSize:], plan, vault, (valueAndLedger << 1) >> 2);
         // Raw words, the array without its length: {swap} reinterprets them in place
         bytes memory raw;
         assembly ("memory-safe") {
@@ -161,7 +193,8 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         return raw;
     }
 
-    /// @dev SWAP_TAG | legs | msg.value << 1 | usesLedger | plan words | data
+    /// @dev SWAP_TAG | legs | checkLoss << 255 | msg.value << 1 | usesLedger | plan words | data. msg.value
+    /// is far below 2^254, so it never reaches the checkLoss bit.
     function _unlockPayload(
         bytes calldata data,
         Plan memory plan,
@@ -173,6 +206,7 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
     {
         uint256 legs = plan.legs;
         bool usesLedger = plan.usesLedger;
+        bool checkLoss = plan.checkLoss;
         uint256[] memory words = plan.words;
         uint256 wordsSize = legs * 64;
         payload = new bytes(65 + wordsSize + data.length);
@@ -180,7 +214,7 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
             let p := add(payload, 0x20)
             mstore8(p, 0x01) // SWAP_TAG
             mstore(add(p, 0x01), legs)
-            mstore(add(p, 0x21), or(shl(1, value), usesLedger))
+            mstore(add(p, 0x21), or(shl(255, checkLoss), or(shl(1, value), usesLedger)))
             mcopy(add(p, 0x41), add(words, 0x20), wordsSize)
             calldatacopy(add(add(p, 0x41), wordsSize), data.offset, data.length)
         }
@@ -219,11 +253,15 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         // indices. Allocated by the first leg that parks or spends parked funds.
         uint256[] memory parkedByV3;
         uint256 legs = 0;
+        // Per token, by its first entry in the table: whether a leg so far spent it
+        uint256 spent = 0;
+        bool loops = false;
         while (pos < length) {
             require(legs < 255, MalformedSwap());
             uint256 word;
             uint256 start = pos;
             (word, pos) = _prepareLeg(data, pos, length, tokenCount, words, legs);
+            (spent, loops) = _noteLoop(data, word, spent, loops);
             uint256 flags = word >> 248;
             if (flags & SwapFlags.V4 != 0) anyV4 = true;
             if (flags & (SwapFlags.HELD | SwapFlags.PARK) != 0) {
@@ -259,7 +297,7 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         assembly ("memory-safe") {
             mstore(words, mul(2, legs)) // the array was sized for the most legs `data` could hold
         }
-        plan = Plan({legs: legs, usesLedger: parkedByV3.length != 0, words: words});
+        plan = Plan({legs: legs, usesLedger: parkedByV3.length != 0, checkLoss: loops, words: words});
     }
 
     /// @dev Validates the leg at `pos`, checks its pool in the caller's registry and writes its plan words.
@@ -305,6 +343,25 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
             mstore(at, key)
             mstore(add(at, 0x20), band)
         }
+    }
+
+    /// @dev Whether the call loops so far: true if it already did, or if the leg whose first word is
+    /// `word` outputs a token an earlier leg spent. Then marks the leg's input as spent. `spent` has one
+    /// bit per token, at the index of its first entry in the table, so a token listed twice is one token.
+    function _noteLoop(
+        bytes calldata data,
+        uint256 word,
+        uint256 spent,
+        bool loops
+    )
+        private
+        pure
+        returns (uint256, bool)
+    {
+        uint256 inIndex = (word >> 240) & 0xff;
+        uint256 outIndex = (word >> 232) & 0xff;
+        if (spent & (uint256(1) << _firstIndex(data, outIndex, _tokenAt(data, outIndex))) != 0) loops = true;
+        return (spent | (uint256(1) << _firstIndex(data, inIndex, _tokenAt(data, inIndex))), loops);
     }
 
     /// @dev Sets TO_MANAGER on the band word of every leg in `producers` (a bit mask of leg indices)
@@ -375,22 +432,71 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
             ledger.held = new uint256[](tokenCount);
         }
         ledger.value = value;
+        Flows memory flows;
+        if (plan.checkLoss) {
+            flows.paid = new uint256[](tokenCount);
+            flows.received = new uint256[](tokenCount);
+        }
         Leg memory leg;
         uint256 pos = SwapFlags.HEADER_SIZE + 20 * tokenCount;
         for (uint256 i = 0; i < legs; i++) {
             pos = _parse(data, pos, ledger, leg);
             (uint256 key, uint256 band) = _planWords(plan.words, i);
+            uint256 paid;
+            uint256 received;
             if (leg.flags & SwapFlags.V4 != 0) {
-                amounts[i] = _v4Leg(leg, bytes32(key), band, vault, ledger);
+                (paid, received) = _v4Leg(leg, bytes32(key), band, vault, ledger);
             } else {
-                amounts[i] = _v3Leg(leg, _asAddress(key), band, vault, ledger);
+                (paid, received) = _v3Leg(leg, _asAddress(key), band, vault, ledger);
             }
+            amounts[i] = leg.flags & SwapFlags.EXACT_OUT != 0 ? paid : received;
+            if (plan.checkLoss) _recordFlows(flows, leg, paid, received);
         }
         if (plan.usesLedger) {
             for (uint256 t = 0; t < tokenCount; t++) {
                 require(ledger.credit[t] == 0 && ledger.held[t] == 0, FundsLeftInProxy());
             }
         }
+        if (plan.checkLoss) _requireNoLossOnLoop(data, tokenCount, flows);
+    }
+
+    /// @dev Adds what the leg just run took from, and delivered to, the caller, as the pool reported it.
+    /// Per table index; {_requireNoLossOnLoop} sums a token's entries.
+    function _recordFlows(Flows memory flows, Leg memory leg, uint256 paid, uint256 received) private pure {
+        if (leg.flags & SwapFlags.HELD == 0) flows.paid[leg.inIndex] += paid;
+        if (leg.flags & SwapFlags.PARK == 0) flows.received[leg.outIndex] += received;
+    }
+
+    /// @dev THE LOSS CHECK ON LOOPS. A call loops when a leg's output is a token an earlier leg spent:
+    /// value went out and came back, as in an arbitrage, but also as in churning a pool's fee
+    /// (A -> B -> A ...) or buying high in one pool and selling low in another. Such a call must leave
+    /// the caller with at least as much of every token as it paid in, which an arbitrage does and both
+    /// attacks cannot. Every token counts, not only the looped one, so a loss elsewhere in the call
+    /// cannot ride along with a profitable loop. Amounts are what the pools reported, summed per address.
+    function _requireNoLossOnLoop(bytes calldata data, uint256 tokenCount, Flows memory flows) private pure {
+        uint256[] memory paid = flows.paid;
+        uint256[] memory received = flows.received;
+        // Move every duplicate entry's amounts onto the token's first entry
+        for (uint256 t = 1; t < tokenCount; t++) {
+            uint256 first = _firstIndex(data, t, _tokenAt(data, t));
+            if (first != t) {
+                paid[first] += paid[t];
+                received[first] += received[t];
+                paid[t] = 0;
+                received[t] = 0;
+            }
+        }
+        for (uint256 t = 0; t < tokenCount; t++) {
+            require(received[t] >= paid[t], LossyLoop());
+        }
+    }
+
+    /// @dev The first index of the token table holding `token`, which the table holds at `index`
+    function _firstIndex(bytes calldata data, uint256 index, address token) private pure returns (uint256) {
+        for (uint256 j = 0; j < index; j++) {
+            if (_tokenAt(data, j) == token) return j;
+        }
+        return index;
     }
 
     /// @dev Parses the leg at `pos` into `leg` and returns the position of the next one. A HELD leg's
@@ -457,7 +563,8 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         return pos;
     }
 
-    /// @dev One V3 leg on `pool`, which {_prepare} derived and checked
+    /// @dev One V3 leg on `pool`, which {_prepare} derived and checked. Returns what the pool took and
+    /// what it delivered.
     function _v3Leg(
         Leg memory leg,
         address pool,
@@ -466,7 +573,7 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         Ledger memory ledger
     )
         private
-        returns (uint256)
+        returns (uint256 paid, uint256 received)
     {
         _requireInBandWord(_v3Tick(pool), band);
 
@@ -480,17 +587,17 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         uint256 creditIn = held ? ledger.credit[leg.inIndex] : 0;
         uint256 mode = (held ? MODE_HELD : 0) | (toManager ? MODE_TO_MANAGER : 0);
 
-        (uint256 paid, uint256 received) = _v3Swap(pool, recipient, leg.tokenIn < leg.tokenOut, leg, mode, creditIn);
+        (paid, received) = _v3Swap(pool, recipient, leg.tokenIn < leg.tokenOut, leg, mode, creditIn);
         _requireInBandWord(_v3Tick(pool), band);
         _checkBounds(leg, paid, received);
 
         if (held) _spend(ledger, leg.inIndex, paid);
         if (toManager) ledger.credit[leg.outIndex] += received;
         else if (park) ledger.held[leg.outIndex] += received;
-        return leg.flags & SwapFlags.EXACT_OUT != 0 ? paid : received;
     }
 
-    /// @dev One V4 leg on pool `poolId`, which {_prepare} derived and checked; inside the swap unlock
+    /// @dev One V4 leg on pool `poolId`, which {_prepare} derived and checked; inside the swap unlock.
+    /// Returns what the pool took and what it delivered.
     function _v4Leg(
         Leg memory leg,
         bytes32 poolId,
@@ -499,11 +606,11 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         Ledger memory ledger
     )
         private
-        returns (uint256)
+        returns (uint256 paid, uint256 received)
     {
         bytes32 stateSlot = _poolStateSlot(poolId);
         _requireInBandWord(_tickAt(stateSlot), band);
-        (uint256 paid, uint256 received) = _v4Swap(leg);
+        (paid, received) = _v4Swap(leg);
         _requireInBandWord(_tickAt(stateSlot), band);
         _checkBounds(leg, paid, received);
 
@@ -520,7 +627,6 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         // Deliver the output. A parked output stays in the PoolManager as credit.
         if (leg.flags & SwapFlags.PARK != 0) ledger.credit[leg.outIndex] += received;
         else if (received > 0) _take(leg.tokenOut, vault, received);
-        return leg.flags & SwapFlags.EXACT_OUT != 0 ? paid : received;
     }
 
     /// @dev The bounds every swap entry point has always had: exact input spends at most `amount` and
@@ -585,8 +691,9 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         assembly ("memory-safe") {
             mstore(0, 0x3850c7bd) // slot0()
             if iszero(staticcall(gas(), pool, 0x1c, 0x04, 0, 0x40)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
+                let m := mload(0x40)
+                returndatacopy(m, 0, returndatasize())
+                revert(m, returndatasize())
             }
             if lt(returndatasize(), 0x40) {
                 mstore(0, 0x2bab4241) // NotAPool()
@@ -689,7 +796,7 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
             mode := byte(0, calldataload(add(data.offset, 20)))
             creditIn := calldataload(add(data.offset, 21))
         }
-        if (mode & MODE_TO_MANAGER != 0) require(_settle() == amountOut, UnexpectedSettlement());
+        if (mode & MODE_TO_MANAGER != 0) require(_settle(0) == amountOut, UnexpectedSettlement());
         if (mode & MODE_HELD == 0) {
             // The expected pool is only set while `_v3Swap` runs, inside a locked entry point (a canonical
             // pool calls back before its `swap` returns), so the lock is held
@@ -750,6 +857,8 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
                 returndatacopy(m, 0, returndatasize())
                 revert(m, returndatasize())
             }
+            // Without a whole BalanceDelta, slot 0 would still hold whatever an earlier call left there
+            if lt(returndatasize(), 0x20) { revert(0, 0) }
             let delta := mload(0)
             let inDelta := signextend(15, delta)
             let outDelta := sar(128, delta)
@@ -775,7 +884,7 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
     function _payFromVault(address token, address vault, uint256 amount) private {
         _sync(token);
         _transferFrom(token, vault, address(POOL_MANAGER), amount);
-        require(_settle() == amount, UnexpectedSettlement());
+        require(_settle(0) == amount, UnexpectedSettlement());
     }
 
     /// @dev Pays the PoolManager `amount` of ERC20 `token` parked in the proxy; the settlement must
@@ -783,7 +892,7 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
     function _payFromProxy(address token, uint256 amount) private {
         _sync(token);
         _transfer(token, address(POOL_MANAGER), amount);
-        require(_settle() == amount, UnexpectedSettlement());
+        require(_settle(0) == amount, UnexpectedSettlement());
     }
 
     /// @dev Pays the PoolManager `amount` of ETH out of what is left of the caller's msg.value, never out
@@ -794,35 +903,34 @@ abstract contract UniswapSwapProxy is UniswapV3ProxyBase, PoolManagerBase, PoolR
         require(amount <= value, NotEnoughEthSent());
         ledger.value = value - amount;
         _sync(address(0));
-        address manager = address(POOL_MANAGER);
-        assembly ("memory-safe") {
-            mstore(0, 0x11da60b4) // settle()
-            if iszero(call(gas(), manager, amount, 0x1c, 0x04, 0, 0x20)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
-            }
-        }
+        require(_settle(amount) == amount, UnexpectedSettlement());
     }
 
+    // A failed call's revert data is copied to free memory, not to offset 0: data longer than the
+    // 64-byte scratch space would overwrite the free memory pointer, which "memory-safe" rules out.
     function _sync(address token) private {
         address manager = address(POOL_MANAGER);
         assembly ("memory-safe") {
             mstore(0, 0xa5841194) // sync(address)
             mstore(0x20, token)
             if iszero(call(gas(), manager, 0, 0x1c, 0x24, 0, 0)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
+                let m := mload(0x40)
+                returndatacopy(m, 0, returndatasize())
+                revert(m, returndatasize())
             }
         }
     }
 
-    function _settle() private returns (uint256 paid) {
+    /// @dev `settle()` with `value` wei attached (native ETH; 0 for an ERC20 synced and paid before);
+    /// returns what the PoolManager credited
+    function _settle(uint256 value) private returns (uint256 paid) {
         address manager = address(POOL_MANAGER);
         assembly ("memory-safe") {
             mstore(0, 0x11da60b4) // settle()
-            if iszero(call(gas(), manager, 0, 0x1c, 0x04, 0, 0x20)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
+            if iszero(call(gas(), manager, value, 0x1c, 0x04, 0, 0x20)) {
+                let m := mload(0x40)
+                returndatacopy(m, 0, returndatasize())
+                revert(m, returndatasize())
             }
             if lt(returndatasize(), 0x20) { revert(0, 0) }
             paid := mload(0)

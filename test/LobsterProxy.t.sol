@@ -104,8 +104,8 @@ contract LobsterProxyTest is Test {
     uint8 constant MINT = 1;
     uint8 constant SWAP = 2;
     uint8 constant BOTH = 3;
-    /// @dev The reason `check` gives a caller that is not a Roles modifier
-    bytes32 constant NO_AVATAR = "No avatar";
+    /// @dev The reason `check` gives any caller outside the proxy's own operation
+    bytes32 constant NOT_PROXY_CALL = "Not the proxy's call";
 
     LobsterProxy lobster;
     address factory;
@@ -182,6 +182,27 @@ contract LobsterProxyTest is Test {
                 deadline: block.timestamp
             })
         );
+    }
+
+    /// @dev A new (a, b, FEE) V3 pool with liquidity, that vault A registered for swaps at any price.
+    /// This contract must hold both tokens and approve the proxy.
+    function _newSwapPool(address a, address b) internal returns (address pool) {
+        _createPoolWithLiquidity(a, b, FEE);
+        pool = _poolOf(a, b, FEE);
+        bytes32 key = lobster.v3Key(pool);
+        _set(vaultA, key, SWAP);
+        _anyPrice(vaultA, key);
+    }
+
+    /// @dev A third plain token, held by this contract and vault A, both approving the proxy. With token0
+    /// and token1 alone, a chain of two legs ends on the token it started from: a loop.
+    function _tokenC() internal returns (MockERC20 tokenC) {
+        tokenC = new MockERC20("Token C", "TKC", 18);
+        tokenC.mint(address(this), 100_000e18);
+        tokenC.approve(address(lobster), type(uint256).max);
+        tokenC.mint(vaultA, 10_000e18);
+        vm.prank(vaultA);
+        tokenC.approve(address(lobster), type(uint256).max);
     }
 
     function _poolOf(address a, address b, uint24 fee) internal view returns (address) {
@@ -524,17 +545,22 @@ contract LobsterProxyTest is Test {
 
     /// @notice A swap leg has no recipient field, so its output can only reach the caller: for every
     /// kind of V3 leg (exact input or output, either direction, either pool, with a price limit the
-    /// swap does not reach), alone, two in one call, or chained (a PARK leg whose output a later HELD
-    /// leg spends), the vault pays and receives exactly what is reported, and none of the addresses the
-    /// old recipient check refused (another vault, an outsider, address(0), the proxy, a precompile)
-    /// gains or loses anything. (V4 legs need a real PoolManager: see the V4 suites.)
+    /// swap does not reach), alone, two in one call (one on each pool), or chained (a PARK leg whose
+    /// output a later HELD leg spends), the vault pays and receives exactly what is reported, and none of
+    /// the addresses the old recipient check refused (another vault, an outsider, address(0), the proxy,
+    /// a precompile) gains or loses anything. The calls of several legs do not loop (no leg's output is a
+    /// token an earlier leg spent): a loop that loses the pools' fees reverts (`LossyLoop`). (V4 legs
+    /// need a real PoolManager: see the V4 suites.)
     function test_swap_outputsAlwaysGoToTheCaller() public {
         _set(vaultA, _key(FEE), SWAP);
         _set(vaultA, _key(OTHER_FEE), SWAP);
+        // the chain below starts on token C, so that it ends on a token no earlier leg spent
+        MockERC20 tokenC = _tokenC();
+        address cPool = _newSwapPool(address(tokenC), address(token1));
         address[5] memory others = [vaultB, makeAddr("someone"), address(0), address(lobster), address(2)];
-        uint256[2][5] memory held;
+        uint256[3][5] memory held;
         for (uint256 i = 0; i < others.length; i++) {
-            held[i] = [token0.balanceOf(others[i]), token1.balanceOf(others[i])];
+            held[i] = [token0.balanceOf(others[i]), token1.balanceOf(others[i]), tokenC.balanceOf(others[i])];
         }
 
         SwapCalldata.Leg[4] memory legs = [
@@ -558,27 +584,43 @@ contract LobsterProxyTest is Test {
         vm.expectCall(_pool(OTHER_FEE), _poolSwapCall(vaultA, false, -1e18, limitOut.sqrtPriceLimitX96), 1);
         _swapAndCheckCaller(vaultA, limitOut);
 
-        // two legs in one call: both outputs land at the caller
+        // two legs in one call, one on each pool: each pool pays out exactly its leg's reported output,
+        // and both outputs land at the caller. Both legs sell token0: a leg buying it back would make the
+        // call loop.
         uint256 t0 = token0.balanceOf(vaultA);
         uint256 t1 = token1.balanceOf(vaultA);
-        uint256[] memory amounts = _swap(vaultA, _legs(_exactIn(true, FEE), _exactIn(false, OTHER_FEE)));
-        assertEq(token0.balanceOf(vaultA), t0 - 1e18 + amounts[1], "two legs: token0");
-        assertEq(token1.balanceOf(vaultA), t1 + amounts[0] - 1e18, "two legs: token1");
+        uint256 feePoolT1 = token1.balanceOf(_pool(FEE));
+        uint256 otherPoolT1 = token1.balanceOf(_pool(OTHER_FEE));
+        uint256[] memory amounts = _swap(vaultA, _legs(_exactIn(true, FEE), _exactIn(true, OTHER_FEE)));
+        assertGt(amounts[0], 0, "two legs: the first leg delivered nothing; test proves nothing");
+        assertGt(amounts[1], 0, "two legs: the second leg delivered nothing; test proves nothing");
+        assertEq(token0.balanceOf(vaultA), t0 - 2e18, "two legs: token0");
+        assertEq(token1.balanceOf(vaultA), t1 + amounts[0] + amounts[1], "two legs: token1");
+        assertEq(
+            token1.balanceOf(_pool(FEE)), feePoolT1 - amounts[0], "two legs: the first pool paid out another amount"
+        );
+        assertEq(
+            token1.balanceOf(_pool(OTHER_FEE)),
+            otherPoolT1 - amounts[1],
+            "two legs: the second pool paid out another amount"
+        );
 
-        // a V3 -> V3 chain: the first leg parks its output, the HELD leg spends exactly all of it, and
-        // only the HELD leg's output reaches the caller
-        SwapCalldata.Leg memory park = _exactIn(true, FEE);
+        // a V3 -> V3 chain, token C -> token1 -> token0: the first leg parks its output, the HELD leg
+        // spends exactly all of it, and only the HELD leg's output reaches the caller
+        SwapCalldata.Leg memory park = _v3(address(tokenC), address(token1), FEE, false, 1e18, 0);
         park.park = true;
         t0 = token0.balanceOf(vaultA);
         t1 = token1.balanceOf(vaultA);
-        uint256 feePoolT1 = token1.balanceOf(_pool(FEE));
-        uint256 otherPoolT1 = token1.balanceOf(_pool(OTHER_FEE));
+        uint256 tC = tokenC.balanceOf(vaultA);
+        uint256 cPoolT1 = token1.balanceOf(cPool);
+        otherPoolT1 = token1.balanceOf(_pool(OTHER_FEE));
         vm.expectCall(_pool(OTHER_FEE), abi.encodeWithSelector(IUniswapV3PoolMinimal.swap.selector, vaultA, false), 1);
         amounts = _swap(vaultA, _legs(park, _held(_exactIn(false, OTHER_FEE))));
         assertGt(amounts[0], 0, "chain: nothing was parked; test proves nothing");
-        assertEq(token0.balanceOf(vaultA), t0 - 1e18 + amounts[1], "chain: token0");
+        assertEq(tokenC.balanceOf(vaultA), tC - 1e18, "chain: token C");
+        assertEq(token0.balanceOf(vaultA), t0 + amounts[1], "chain: token0");
         assertEq(token1.balanceOf(vaultA), t1, "chain: the parked output reached the caller");
-        assertEq(token1.balanceOf(_pool(FEE)), feePoolT1 - amounts[0], "chain: the first leg paid out another amount");
+        assertEq(token1.balanceOf(cPool), cPoolT1 - amounts[0], "chain: the first leg paid out another amount");
         assertEq(
             token1.balanceOf(_pool(OTHER_FEE)), otherPoolT1 + amounts[0], "chain: the HELD leg spent another amount"
         );
@@ -586,6 +628,7 @@ contract LobsterProxyTest is Test {
         for (uint256 i = 0; i < others.length; i++) {
             assertEq(token0.balanceOf(others[i]), held[i][0], string.concat("token0 of other ", vm.toString(i)));
             assertEq(token1.balanceOf(others[i]), held[i][1], string.concat("token1 of other ", vm.toString(i)));
+            assertEq(tokenC.balanceOf(others[i]), held[i][2], string.concat("token C of other ", vm.toString(i)));
         }
         _assertProxyHoldsNothing();
     }
@@ -701,7 +744,9 @@ contract LobsterProxyTest is Test {
     function test_swap_deadlineCoversTheWholeCall() public {
         _set(vaultA, _key(FEE), SWAP);
         _set(vaultA, _key(OTHER_FEE), SWAP);
-        SwapCalldata.Leg[] memory legs = _legs(_exactIn(true, FEE), _exactIn(false, OTHER_FEE));
+        // one leg on each pool, both selling token0: a leg buying it back would make the call loop, and
+        // lose the pools' fees (`LossyLoop`)
+        SwapCalldata.Leg[] memory legs = _legs(_exactIn(true, FEE), _exactIn(true, OTHER_FEE));
 
         uint256[] memory amounts = _swap(vaultA, legs); // deadline == block.timestamp
         assertEq(amounts.length, 2, "one amount per leg");
@@ -1496,7 +1541,8 @@ contract LobsterProxyTest is Test {
             lobster.unlockCallback(managerUnlocks[i]);
         }
 
-        // check: a view, which only ever answers a Roles modifier; to anyone else it says no
+        // check: a view, which only says yes to the modifier of an operation in progress; no
+        // operation is running, so it says no
         bytes memory addLiquidity = abi.encodeCall(
             IPoolManagerMinimal.modifyLiquidity,
             (
@@ -1509,8 +1555,8 @@ contract LobsterProxyTest is Test {
         (bool allowed, bytes32 reason) =
             lobster.check(poolManager, 0, addLiquidity, uint8(Operation.Call), 0, 0, bytes12(0));
         vm.stopPrank();
-        assertFalse(allowed, "check allowed a call for a non-modifier");
-        assertEq(reason, NO_AVATAR);
+        assertFalse(allowed, "check allowed a call outside an operation");
+        assertEq(reason, NOT_PROXY_CALL);
 
         uint256[4] memory afterwards = _balances(vaultA);
         for (uint256 k = 0; k < 4; k++) {
@@ -1639,27 +1685,37 @@ contract LobsterProxyTest is Test {
     /// leg would spend that output) and can forge no callback; the call then completes and spends
     /// exactly what it parked. The token's hook fires inside the HELD leg's callback, as the proxy pays
     /// the pool with the output it parked, and records that the proxy holds exactly that output then.
+    /// The call is a chain token1 -> EVIL -> token0 through two pools: a round trip token0 -> EVIL ->
+    /// token0 would loop and lose the pool's fees (`LossyLoop`).
     function test_reentrancy_parkedFundsAreLockedMidCall() public {
         ReenterOnTransfer evil = _evilPool();
         address evilPool = _poolOf(address(token0), address(evil), FEE);
+        address sourcePool = _newSwapPool(address(token1), address(evil)); // where the parked EVIL comes from
         (bytes[] memory calls, bytes[] memory reverts) = _reentryAttempts(address(evil));
         evil.arm(address(lobster), evilPool, calls); // fires when the proxy pays the pool the EVIL it parked
 
-        SwapCalldata.Leg memory park = _v3(address(token0), address(evil), FEE, false, 1e18, 0);
+        SwapCalldata.Leg memory park = _v3(address(token1), address(evil), FEE, false, 1e18, 0);
         park.park = true;
         SwapCalldata.Leg memory spend = _held(_v3(address(evil), address(token0), FEE, false, 0, 0));
         uint256 t0 = token0.balanceOf(vaultA);
+        uint256 t1 = token1.balanceOf(vaultA);
+        uint256 sourceEvil = evil.balanceOf(sourcePool);
         uint256 poolEvil = evil.balanceOf(evilPool);
         uint256[] memory amounts = _swap(vaultA, _legs(park, spend));
 
         _assertEveryAttemptFailed(evil, reverts);
         assertGt(amounts[0], 0, "nothing was parked; test proves nothing");
         assertEq(evil.proxyBalanceWhenFired(), amounts[0], "the hook fired while nothing was parked; proves nothing");
-        assertEq(evil.balanceOf(evilPool), poolEvil, "the HELD leg did not spend exactly the parked output");
-        assertEq(token0.balanceOf(vaultA), t0 - 1e18 + amounts[1], "the vault did not get the round trip");
+        assertEq(evil.balanceOf(sourcePool), sourceEvil - amounts[0], "the first leg paid out another amount");
+        assertEq(
+            evil.balanceOf(evilPool), poolEvil + amounts[0], "the HELD leg did not spend exactly the parked output"
+        );
+        assertEq(token1.balanceOf(vaultA), t1 - 1e18, "the vault did not pay the first leg");
+        assertEq(token0.balanceOf(vaultA), t0 + amounts[1], "the vault did not get the chain's output");
         assertEq(evil.balanceOf(vaultA), 0, "the parked output reached the vault");
         assertEq(evil.balanceOf(address(lobster)), 0, "proxy kept the parked output");
         assertEq(token0.balanceOf(address(lobster)), 0, "proxy kept token0");
+        assertEq(token1.balanceOf(address(lobster)), 0, "proxy kept token1");
     }
 
     // ---------------------------------------------------------------------------

@@ -10,16 +10,24 @@ import {LiquidityAmounts} from "./libraries/uniswapV3/LiquidityAmounts.sol";
 import {CallbackValidation} from "./libraries/uniswapV3/CallbackValidation.sol";
 import {UniswapV3ProxyBase} from "./base/UniswapV3ProxyBase.sol";
 import {PoolRegistry} from "./base/PoolRegistry.sol";
+import {VaultSettings} from "./base/VaultSettings.sol";
 import {PositionRecorder, Range} from "./base/PositionRecorder.sol";
 
 /// @title Uniswap V3 liquidity provision
 /// @notice Mints a position directly on a V3 pool and pays for it from the caller's balance. The
 /// position belongs to the recipient inside the pool itself; there is no NFT. Entry points: `mint`,
 /// and `mintWithRecording`, which also lists the range ({PositionRecorder}). Both mint only on a pool
-/// the caller registered with `PERMISSION_MINT` ({PoolRegistry}), inside its price band, to itself.
+/// the caller registered with `PERMISSION_MINT` ({PoolRegistry}), inside its price band, to itself, and
+/// only once its add cooldown has run out ({VaultSettings}).
 /// @dev Abstract on purpose: this is a mixin combined into {LobsterProxy}, which owns the
 /// constructor. Deploy {LobsterProxy} rather than this.
-abstract contract UniswapV3MintProxy is UniswapV3ProxyBase, PoolRegistry, PositionRecorder, IUniswapV3MintCallback {
+abstract contract UniswapV3MintProxy is
+    UniswapV3ProxyBase,
+    PoolRegistry,
+    VaultSettings,
+    PositionRecorder,
+    IUniswapV3MintCallback
+{
     /// @notice Mints liquidity on a V3 pool the caller registered with `PERMISSION_MINT`, to the caller
     /// @dev See {_mint} for how the position is owned and withdrawn
     function mint(MintParams calldata params) external nonReentrant returns (uint256 amount0, uint256 amount1) {
@@ -53,6 +61,7 @@ abstract contract UniswapV3MintProxy is UniswapV3ProxyBase, PoolRegistry, Positi
         (, int24 tick) = _slot0(pool);
         _requireInBand(tick, minTick, maxTick);
         _checkDeadline(params.deadline);
+        _useAddCooldown(msg.sender);
         (amount0, amount1) = _mint(params);
     }
 
