@@ -574,6 +574,23 @@ contract RolesRealTrampolineTest is Test {
         return rd;
     }
 
+    /// @dev `_revertData`, with the call made while `v`'s `modifyLiquidityV4` runs (`modifying`: while the
+    /// proxy makes its own `modifyLiquidity` call), through the harness etched over the proxy
+    function _revertDataDuring(
+        Vault memory v,
+        bool modifying,
+        address target,
+        bytes memory data
+    )
+        internal
+        returns (bytes memory)
+    {
+        (bool ok, bytes memory rd) = LobsterProxyHarness(address(proxy))
+            .callInContext(v.safe, address(v.roles), modifying, address(this), target, data);
+        assertFalse(ok, "expected a revert");
+        return rd;
+    }
+
     /// @dev The selector of an error: the first four bytes of its revert data
     function _selector(bytes memory rd) internal pure returns (bytes4) {
         // Keeping only the first four bytes is the point
@@ -976,12 +993,13 @@ contract RolesRealTrampolineTest is Test {
 
         // From here, as if modifyLiquidityV4 were running for v and making its own modifyLiquidity call:
         // the harness, etched over the proxy, keeps its registry and writes the transient context the
-        // real call sets
+        // real call sets, around each call ({LobsterProxyHarness-callInContext})
         vm.etch(address(proxy), address(new LobsterProxyHarness(V3_FACTORY, PM)).code);
-        LobsterProxyHarness(address(proxy)).setV4Context(v.safe, address(v.roles), true);
 
         // add on a pool the Safe did not register: refused
-        rd = _revertData(
+        rd = _revertDataDuring(
+            v,
+            true,
             address(m),
             abi.encodeCall(RoleMember.call, (address(v.roles), PM, _mlCalldata(unregKey, 1e18, ""), ROLE_PROXY, true))
         );
@@ -990,7 +1008,9 @@ contract RolesRealTrampolineTest is Test {
         assertEq(info, POOL_NOT_ALLOWED);
 
         // non-empty hook data
-        rd = _revertData(
+        rd = _revertDataDuring(
+            v,
+            true,
             address(m),
             abi.encodeCall(RoleMember.call, (address(v.roles), PM, _mlCalldata(key, 1e18, hex"01"), ROLE_PROXY, true))
         );
@@ -998,25 +1018,29 @@ contract RolesRealTrampolineTest is Test {
         assertEq(info, MALFORMED_CALLDATA);
 
         // registered pool, add: condition passes (locked PoolManager makes the Safe call fail)
-        rd = _revertData(
+        rd = _revertDataDuring(
+            v,
+            true,
             address(m),
             abi.encodeCall(RoleMember.call, (address(v.roles), PM, _mlCalldata(key, 1e18, ""), ROLE_PROXY, true))
         );
         assertEq(_selector(rd), IRolesErrors.ModuleTransactionFailed.selector);
 
         // v's own modifier while v's operation is between the proxy's calls (settling): refused
-        LobsterProxyHarness(address(proxy)).setV4Context(v.safe, address(v.roles), false);
-        rd = _revertData(
+        rd = _revertDataDuring(
+            v,
+            false,
             address(m),
             abi.encodeCall(RoleMember.call, (address(v.roles), PM, _mlCalldata(key, 1e18, ""), ROLE_PROXY, true))
         );
         (st, info) = _decodeViolation(rd);
         assertEq(st, S_CUSTOM_VIOLATION);
         assertEq(info, NOT_PROXYS_CALL);
-        LobsterProxyHarness(address(proxy)).setV4Context(v.safe, address(v.roles), true);
 
         // a DIFFERENT vault's modifier, while v's operation runs: refused, although w registered the pool
-        rd = _revertData(
+        rd = _revertDataDuring(
+            v,
+            true,
             address(m),
             abi.encodeCall(RoleMember.call, (address(w.roles), PM, _mlCalldata(key, 1e18, ""), ROLE_PROXY, true))
         );

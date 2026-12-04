@@ -546,10 +546,16 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
             IPoolManagerMinimal.modifyLiquidity,
             (cleanKey, ModifyLiquidityParams({tickLower: LOWER, tickUpper: UPPER, liquidityDelta: 1e18, salt: 0}), "")
         );
-        vm.prank(address(liq));
+        (bool ok, bytes memory ret) = _callAs(
+            address(liq),
+            address(a.roles),
+            abi.encodeCall(
+                a.roles.execTransactionWithRole, (address(manager), 0, call, Operation.Call, ROLE_PROXY, true)
+            )
+        );
+        assertFalse(ok, "the add went through");
         bytes32 reason = "Pool not allowed";
-        vm.expectRevert(abi.encodeWithSelector(MockRoles.ConditionViolation.selector, reason));
-        a.roles.execTransactionWithRole(address(manager), 0, call, Operation.Call, ROLE_PROXY, true);
+        assertEq(ret, abi.encodeWithSelector(MockRoles.ConditionViolation.selector, reason));
     }
 
     // ---------------------------------------------------------------------------
@@ -990,14 +996,39 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         );
     }
 
-    function _check(address to, uint256 value, bytes memory data, uint8 op) internal returns (bool ok, bytes32 why) {
-        vm.prank(address(a.roles));
-        return liq.check(to, value, data, op, 4, data.length - 4, bytes12(0));
+    /// @dev `check` called by `sender`, with the location and size Roles passes for a condition on the
+    /// whole calldata
+    function _checkAs(
+        address sender,
+        address to,
+        uint256 value,
+        bytes memory data,
+        uint8 op
+    )
+        internal
+        returns (bool ok, bytes32 why)
+    {
+        (bool success, bytes memory ret) = _callAs(
+            sender, address(liq), abi.encodeCall(liq.check, (to, value, data, op, 4, data.length - 4, bytes12(0)))
+        );
+        require(success, "check reverted");
+        return abi.decode(ret, (bool, bytes32));
     }
 
-    /// @dev For the rest of the test, as if `modifyLiquidityV4` were running for `v` and making its own
-    /// `modifyLiquidity` call: `check` answers `v`'s modifier as it would then ({LobsterProxyHarness}).
-    /// The proxy keeps its registry and settings; a real `modifyLiquidityV4` call clears the context.
+    /// @dev `check` called by the vault's own modifier
+    function _check(address to, uint256 value, bytes memory data, uint8 op) internal returns (bool ok, bytes32 why) {
+        return _checkAs(address(a.roles), to, value, data, op);
+    }
+
+    /// @dev The operation `_inFlight` set: its vault (zero before), its modifier, and whether the proxy
+    /// is making its own `modifyLiquidity` call
+    address internal inFlightVault;
+    address internal inFlightModifier;
+    bool internal inFlightModifying;
+
+    /// @dev From here on, every `_callAs` runs as if `modifyLiquidityV4` were running for `v` and making
+    /// its own `modifyLiquidity` call ({LobsterProxyHarness-callInContext}). The proxy keeps its registry
+    /// and settings.
     function _inFlight(Vault memory v) internal {
         _inFlight(v, true);
     }
@@ -1005,7 +1036,19 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
     /// @dev Same; without `modifying`, as if the operation were between its own calls (settling)
     function _inFlight(Vault memory v, bool modifying) internal {
         vm.etch(address(liq), address(new LobsterProxyHarness(v3Factory, address(manager))).code);
-        LobsterProxyHarness(address(liq)).setV4Context(address(v.safe), address(v.roles), modifying);
+        (inFlightVault, inFlightModifier, inFlightModifying) = (address(v.safe), address(v.roles), modifying);
+    }
+
+    /// @dev `sender` calls `target` with `data`, inside the operation `_inFlight` set if any. The harness
+    /// writes that context and makes the call in one call: transient storage does not outlive a call the
+    /// test makes. Returns what the call returned, without reverting.
+    function _callAs(address sender, address target, bytes memory data) internal returns (bool ok, bytes memory ret) {
+        if (inFlightVault == address(0)) {
+            vm.prank(sender);
+            return target.call(data);
+        }
+        return LobsterProxyHarness(address(liq))
+            .callInContext(inFlightVault, inFlightModifier, inFlightModifying, sender, target, data);
     }
 
     function _assertVerdict(bool ok, bytes32 why, bool expectedOk, bytes32 expectedWhy) internal pure {
@@ -1069,9 +1112,9 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         _assertVerdict(ok, why, false, "Malformed calldata");
 
         // Called by anything but the modifier of the operation in progress: refused, exits included
-        (ok, why) = liq.check(pm, 0, good, 0, 0, 0, bytes12(0));
+        (ok, why) = _checkAs(address(this), pm, 0, good, 0);
         _assertVerdict(ok, why, false, NOT_PROXY_CALL);
-        (ok, why) = liq.check(pm, 0, _modifyCalldata(nativeKey, -1), 0, 0, 0, bytes12(0));
+        (ok, why) = _checkAs(address(this), pm, 0, _modifyCalldata(nativeKey, -1), 0);
         _assertVerdict(ok, why, false, NOT_PROXY_CALL);
     }
 
@@ -1095,19 +1138,23 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
             _inFlight(a);
             caller = address(a.roles);
         }
-        vm.prank(caller);
-        liq.check(to, value, data, op, location, size, extra); // must not revert
+        (bool success,) =
+            _callAs(caller, address(liq), abi.encodeCall(liq.check, (to, value, data, op, location, size, extra)));
+        assertTrue(success, "check reverted");
     }
 
     /// forge-config: default.fuzz.runs = 1024
     function testFuzz_check_corruptedCalldata_neverReverts(uint256 position, uint8 newByte, bool viaModifier) public {
         bytes memory data = _modifyCalldata(cleanKey, 1e18);
         data[bound(position, 0, data.length - 1)] = bytes1(newByte);
-        if (viaModifier) {
-            _inFlight(a);
-            vm.prank(address(a.roles));
-        }
-        (bool ok, bytes32 why) = liq.check(address(manager), 0, data, 0, 0, 0, bytes12(0));
+        if (viaModifier) _inFlight(a);
+        (bool success, bytes memory ret) = _callAs(
+            viaModifier ? address(a.roles) : address(this),
+            address(liq),
+            abi.encodeCall(liq.check, (address(manager), 0, data, 0, 0, 0, bytes12(0)))
+        );
+        assertTrue(success, "check reverted");
+        (bool ok, bytes32 why) = abi.decode(ret, (bool, bytes32));
         if (!viaModifier) _assertVerdict(ok, why, false, NOT_PROXY_CALL);
         // Whatever the byte, an allowed call still decodes to a hookless, registered add or an exit
         if (ok) {
@@ -1599,7 +1646,7 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
             (bool ok, bytes32 why) = _check(address(manager), 0, calls[i], 0);
             _assertVerdict(ok, why, false, NOT_PROXY_CALL);
         }
-        LobsterProxyHarness(address(liq)).setV4Context(address(a.safe), address(a.roles), true);
+        _inFlight(a); // now making its own call
         (bool allowed, bytes32 reason) = _check(address(manager), 0, calls[0], 0);
         _assertVerdict(allowed, reason, true, 0);
     }
@@ -1613,11 +1660,9 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         bytes memory remove = _modifyCalldata(cleanKey, -1e18);
         address[3] memory others = [address(b.roles), address(a.safe), a.executor];
         for (uint256 i = 0; i < others.length; i++) {
-            vm.prank(others[i]);
-            (bool ok, bytes32 why) = liq.check(address(manager), 0, add, 0, 4, add.length - 4, bytes12(0));
+            (bool ok, bytes32 why) = _checkAs(others[i], address(manager), 0, add, 0);
             _assertVerdict(ok, why, false, NOT_PROXY_CALL);
-            vm.prank(others[i]);
-            (ok, why) = liq.check(address(manager), 0, remove, 0, 4, remove.length - 4, bytes12(0));
+            (ok, why) = _checkAs(others[i], address(manager), 0, remove, 0);
             _assertVerdict(ok, why, false, NOT_PROXY_CALL);
         }
         // control: the operation's own modifier
@@ -1697,7 +1742,12 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         a.roles.assignRole(address(rogue), ROLE_PROXY, true);
         _inFlight(a); // `check` now answers as during the proxy's own call
 
-        rogue.run(plan);
+        (bool ok, bytes memory ret) = _callAs(address(this), address(rogue), abi.encodeCall(rogue.run, (plan)));
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
         assertEq(_liquidity(address(a.safe), cleanKey), 0, "the vault's position was not removed");
         assertGt(_liquidity(address(a.safe), cleanKey, ROGUE_LOWER, ROGUE_UPPER), 0, "no out-of-band add");
     }
