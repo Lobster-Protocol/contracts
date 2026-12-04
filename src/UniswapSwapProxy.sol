@@ -254,8 +254,8 @@ abstract contract UniswapSwapProxy is
         uint256[] memory parkedByV3;
         uint256 legs = 0;
         // Per token, by its first entry in the table: whether a leg so far spent it
-        uint256 spent;
-        bool loops;
+        uint256 spent = 0;
+        bool loops = false;
         while (pos < length) {
             require(legs < 255, MalformedSwap());
             uint256 word;
