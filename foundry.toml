@@ -20,6 +20,8 @@ remappings = [
 ]
 
 [rpc_endpoints]
+# `mainnet` reads `RPC`, the variable the fork tests use for their mainnet endpoint
+mainnet = "${RPC}"
 sepolia = "${SEPOLIA_RPC_URL}"
 arb1 = "${ARBITRUM_RPC_URL}"
 base = "${BASE_RPC_URL}"
