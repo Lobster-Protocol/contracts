@@ -126,6 +126,11 @@ contract UnlockingERC20 is MockERC20 {
 /// Every chained call checked against the reference is also checked against that rule, from the
 /// storage writes it made to the proxy's token balances ({_expectedInProxy}, {_proxyHeld}).
 ///
+/// A call that loops (a leg's output is a token an earlier leg spent) must also lose nothing, or it
+/// reverts with LossyLoop ({UniswapSwapProxy-_requireNoLossOnLoop}). The fixed routes here never loop,
+/// but for one loop that gains ({test_chain_loopThatGains_parksAgainATokenItSpent}); the random walks
+/// may, and {_lossyLoop} tells from the one-leg calls which of them the check refuses.
+///
 /// Route graph (five pools, both versions, native ETH in the middle):
 ///   token0 --V3--  token1 --V3--  tokenC
 ///   token0 --V4--  token1 --V4--  ETH  --V4--  tokenC
@@ -148,6 +153,8 @@ contract LobsterChainingTest is BatchSwapFixture {
         uint256[] amounts;
         /// @dev Per leg, what the user paid for it
         uint256[] paid;
+        /// @dev Per leg, what the user received from it
+        uint256[] received;
         /// @dev {_balances} after the last leg
         uint256[] balancesAfter;
     }
@@ -447,16 +454,55 @@ contract LobsterChainingTest is BatchSwapFixture {
         token.mint(address(this), 100_000e18);
         token.approve(address(proxy), type(uint256).max);
         token.approve(address(lpRouter), type(uint256).max);
-        IUniswapV3FactoryMinimal(v3Factory).createPool(address(token0), address(token), FEE);
-        _v3PoolFor(address(token0), address(token)).initialize(SQRT_PRICE_1_1);
-        _mintV3(address(token0), address(token));
-        _allow(user, proxy.v3Key(address(_v3PoolFor(address(token0), address(token)))), SWAP);
+        _openV3Pool(address(token0), address(token));
     }
 
-    /// @dev A token calling back into the proxy when armed, listed against token0
+    /// @dev A 1:1 V3 pool between `a` and `b` with wide liquidity, paid by this contract (which holds both
+    /// and has approved the proxy for both), registered for the user
+    function _openV3Pool(address a, address b) internal {
+        IUniswapV3FactoryMinimal(v3Factory).createPool(a, b, FEE);
+        _v3PoolFor(a, b).initialize(SQRT_PRICE_1_1);
+        _mintV3(a, b);
+        _allow(user, proxy.v3Key(address(_v3PoolFor(a, b))), SWAP);
+    }
+
+    /// @dev A token calling back into the proxy when armed, listed against token0 and against tokenC: a
+    /// call can buy it with token0 and sell it for tokenC, which brings back no token the call spent
     function _deployReentrantToken() internal returns (ReentrantERC20 evil) {
         evil = new ReentrantERC20();
         _listAgainstToken0(evil);
+        _openV3Pool(address(evil), address(tokenC));
+    }
+
+    /// @dev Moves every one of the five pools away from price 1, by a random trade (1 to 41 of its input,
+    /// in a random direction, {_push}), so that pools of the same pair disagree and a walk that comes back
+    /// to a token it spent can gain (an arbitrage) as well as lose
+    function _skewPools(uint256 seed) internal {
+        for (uint8 edge = 0; edge < 5; edge++) {
+            uint256 r = uint256(keccak256(abi.encode(seed, "skew", edge)));
+            (address a, address b) = _edgeTokens(edge);
+            _push(edge, r & 1 == 0 ? a : b, 1e18 + (r >> 1) % 40e18);
+        }
+    }
+
+    /// @dev Someone else, an account of its own, sells `amountIn` of `tokenIn` over `edge`, which moves that
+    /// pool's price. Only that pool and the PoolManager take part: the user, the outsider and the proxy are
+    /// untouched. Run it before {_reference}, which then starts from the moved price.
+    function _push(uint8 edge, address tokenIn, uint256 amountIn) internal {
+        address pusher = makeAddr("pusher");
+        if (tokenIn == ETH) {
+            vm.deal(pusher, pusher.balance + amountIn);
+        } else {
+            MockERC20(tokenIn).mint(pusher, amountIn);
+            vm.prank(pusher);
+            MockERC20(tokenIn).approve(address(proxy), type(uint256).max);
+        }
+        (address a, address b) = _edgeTokens(edge);
+        _allow(pusher, _isV3(edge) ? proxy.v3Key(address(_v3PoolFor(a, b))) : proxy.v4Key(_v4KeyOf(edge)), SWAP);
+        SwapCalldata.Leg memory push = _in(edge, tokenIn, amountIn, TO_CALLER);
+        bytes memory data = _packed(_batch(push));
+        vm.prank(pusher);
+        proxy.swap{value: _valueFor(push)}(data);
     }
 
     // ---------------------------------------------------------------------------
@@ -532,6 +578,7 @@ contract LobsterChainingTest is BatchSwapFixture {
         uint256[4] memory parked;
         ref.amounts = new uint256[](legs.length);
         ref.paid = new uint256[](legs.length);
+        ref.received = new uint256[](legs.length);
         for (uint256 i = 0; i < legs.length; i++) {
             SwapCalldata.Leg memory one = abi.decode(abi.encode(legs[i]), (SwapCalldata.Leg));
             one.park = false;
@@ -543,9 +590,9 @@ contract LobsterChainingTest is BatchSwapFixture {
             vm.prank(user);
             ref.amounts[i] = proxy.swap{value: _valueFor(one)}(data)[0];
             ref.paid[i] = inBefore - _balanceOf(one.tokenIn, user);
-            uint256 received = _balanceOf(one.tokenOut, user) - outBefore;
+            ref.received[i] = _balanceOf(one.tokenOut, user) - outBefore;
             if (legs[i].held) parked[_assetIndex(one.tokenIn)] -= ref.paid[i];
-            if (legs[i].park) parked[_assetIndex(one.tokenOut)] += received;
+            if (legs[i].park) parked[_assetIndex(one.tokenOut)] += ref.received[i];
         }
         for (uint256 t = 0; t < 4; t++) {
             assertEq(parked[t], 0, "test bug: the reference leaves parked funds unspent");
@@ -606,6 +653,43 @@ contract LobsterChainingTest is BatchSwapFixture {
         returns (uint256[] memory amounts)
     {
         amounts = _assertChainMatches(legs, _reference(legs), surplus);
+        _assertNothingParked();
+    }
+
+    /// @dev The loss check on loops ({UniswapSwapProxy-_requireNoLossOnLoop}) as a model over the one-leg
+    /// calls: whether `legs` loop (a leg's output is a token an earlier leg spent) and leave the caller
+    /// with less of some token than it paid in. The caller pays every leg's input but a HELD leg's and
+    /// receives every leg's output but a PARK leg's, in the amounts `ref` measured.
+    function _lossyLoop(SwapCalldata.Leg[] memory legs, Reference memory ref) internal view returns (bool) {
+        bool loops;
+        uint256[4] memory paid;
+        uint256[4] memory received;
+        for (uint256 i = 0; i < legs.length; i++) {
+            for (uint256 j = 0; j < i; j++) {
+                if (legs[j].tokenIn == legs[i].tokenOut) loops = true;
+            }
+            if (!legs[i].held) paid[_assetIndex(legs[i].tokenIn)] += ref.paid[i];
+            if (!legs[i].park) received[_assetIndex(legs[i].tokenOut)] += ref.received[i];
+        }
+        if (!loops) return false;
+        for (uint256 t = 0; t < 4; t++) {
+            if (received[t] < paid[t]) return true;
+        }
+        return false;
+    }
+
+    /// @dev The central property under the loss check on loops: a call that {_lossyLoop} lets through
+    /// matches its one-leg reference as in {_assertChainMatchesManual}; one it refuses reverts with
+    /// LossyLoop and moves nothing. Either way the proxy is left empty.
+    function _assertChainMatchesModel(SwapCalldata.Leg[] memory legs, uint256 surplus) internal {
+        Reference memory ref = _reference(legs);
+        if (_lossyLoop(legs, ref)) {
+            uint256[] memory before = _balances();
+            _assertSwapReverts(legs, _chainValue(legs) + surplus, IProxyErrors.LossyLoop.selector);
+            _assertBalancesEq(_balances(), before, "a lossy loop moved funds");
+        } else {
+            _assertChainMatches(legs, ref, surplus);
+        }
         _assertNothingParked();
     }
 
@@ -704,34 +788,39 @@ contract LobsterChainingTest is BatchSwapFixture {
         _assertChainMatchesManual(_batch(_in(E_V4_E1, address(token1), 1e18, PARKED), _held(E_V4_EC, ETH, TO_CALLER)));
     }
 
-    /// @notice V4 -> V3 -> V3: an ERC20 parked as PoolManager credit, paid by the PoolManager to the first
-    /// V3 pool, whose output waits in the proxy for the second
+    /// @notice V4 -> V3 -> V3: an ERC20 (tokenC, bought with native ETH) parked as PoolManager credit, paid
+    /// by the PoolManager to the first V3 pool, whose output waits in the proxy for the second
     function test_chain_crossesVersionsBothWays() public {
         _assertChainMatchesManual(
             _batch(
-                _in(E_V4_01, address(token1), 1e18, PARKED), // -> token0
-                _held(E_V3_01, address(token0), PARKED), // -> token1
-                _held(E_V3_1C, address(token1), TO_CALLER) // -> tokenC
+                _in(E_V4_EC, ETH, 1e18, PARKED), // -> tokenC
+                _held(E_V3_1C, address(tokenC), PARKED), // -> token1
+                _held(E_V3_01, address(token1), TO_CALLER) // -> token0
             )
         );
     }
 
-    /// @notice Two independent chained routes in one call
+    /// @notice Two independent chained routes in one call, one through V3 and one through V4 with ETH in
+    /// the middle, both ending in tokenC. Route B starts from the caller's own token1, the token route A
+    /// parked and spent on its way.
     function test_chain_twoRoutesInOneBatch() public {
         _assertChainMatchesManual(
             _batch(
                 _in(E_V3_01, address(token0), 1e18, PARKED), // route A: token0 -> token1
                 _held(E_V3_1C, address(token1), TO_CALLER), //            -> tokenC
-                _in(E_V4_EC, address(tokenC), 2e18, PARKED), // route B: tokenC -> ETH
-                _held(E_V4_E1, ETH, TO_CALLER) //                         -> token1
+                _in(E_V4_E1, address(token1), 2e18, PARKED), // route B: token1 -> ETH
+                _held(E_V4_EC, ETH, TO_CALLER) //                         -> tokenC
             )
         );
     }
 
     /// @notice A random walk of 1-4 hops over all five pools, both versions, ETH in the middle or at
-    /// the end, from a random starting token and amount. Each call also opens exactly one unlock if it has
-    /// a V4 leg (none otherwise), and the proxy holds a token during it exactly when a V3 leg hands that
-    /// token to another V3 leg.
+    /// the end, from a random starting token and amount, half the time with every pool first moved to a
+    /// random price ({_skewPools}). Each call also opens exactly one unlock if it has a V4 leg (none
+    /// otherwise), and the proxy holds a token during it exactly when a V3 leg hands that token to another
+    /// V3 leg. A walk that comes back to a token it spent loops: it must revert with LossyLoop, moving
+    /// nothing, when it loses (always at the fixture's equal prices), and otherwise match the one-leg calls
+    /// like any other walk, even when it parks again a token it already spent ({_assertChainMatchesModel}).
     function testFuzz_randomRoute_matchesManualSequence(
         uint256 seed,
         uint256 hops,
@@ -740,12 +829,13 @@ contract LobsterChainingTest is BatchSwapFixture {
     )
         public
     {
+        if (seed & 1 == 1) _skewPools(seed);
         address[3] memory starts = [address(token0), address(token1), address(tokenC)];
-        _assertChainMatchesManual(_randomRoute(starts[start % 3], bound(hops, 1, 4), bound(amount, 1e15, 5e18), seed));
+        _assertChainMatchesModel(_randomRoute(starts[start % 3], bound(hops, 1, 4), bound(amount, 1e15, 5e18), seed), 0);
     }
 
     /// @notice The same random walk starting from native ETH, paid from msg.value with a random surplus,
-    /// which comes back to the caller
+    /// which comes back to the caller (all of msg.value when the walk loops at a loss and reverts)
     function testFuzz_randomRouteFromNativeEth_matchesManualSequence(
         uint256 seed,
         uint256 hops,
@@ -754,9 +844,41 @@ contract LobsterChainingTest is BatchSwapFixture {
     )
         public
     {
-        _assertChainMatchesManual(
+        if (seed & 1 == 1) _skewPools(seed);
+        _assertChainMatchesModel(
             _randomRoute(ETH, bound(hops, 1, 4), bound(amount, 1e15, 5e18), seed), bound(surplus, 0, 10e18)
         );
+    }
+
+    /// @notice A loop that gains (an arbitrage) passes the loss check and chains like any other route,
+    /// even when it parks again a token it already spent: tokenC -V3-> token1 -V3-> token0 -V4-> token1
+    /// -V3-> tokenC, once someone else has sold token1 into the V4 pool (token1 cheap there). token1 first
+    /// waits in the proxy, which pays it to the next V3 pool; token0 is paid by its V3 pool straight to
+    /// the PoolManager; token1 then comes back as credit, which the PoolManager pays to the last V3 pool.
+    /// The random walks reach this only when a skew happens to make their loop gain; at the fixture's
+    /// equal prices the same route loses, and the check refuses it.
+    function test_chain_loopThatGains_parksAgainATokenItSpent() public {
+        SwapCalldata.Leg[] memory legs = _batch(
+            _in(E_V3_1C, address(tokenC), 1e18, PARKED), // -> token1, waits in the proxy
+            _held(E_V3_01, address(token1), PARKED), // -> token0, paid to the PoolManager
+            _held(E_V4_01, address(token0), PARKED), // -> token1 again, as credit
+            _held(E_V3_1C, address(token1), TO_CALLER) // -> tokenC, which the first leg spent
+        );
+        _assertSwapReverts(legs, 0, IProxyErrors.LossyLoop.selector);
+
+        _push(E_V4_01, address(token1), 50e18);
+        Reference memory ref = _reference(legs);
+        assertGt(ref.received[3], ref.paid[0], "test needs a loop that gains");
+        vm.expectCall(address(token1), abi.encodeCall(IERC20Minimal.transfer, (address(v3Pool), ref.amounts[0])), 1);
+        vm.expectCall(address(token0), abi.encodeCall(IERC20Minimal.transfer, (address(manager), ref.amounts[1])), 1);
+        vm.expectCall(
+            address(manager),
+            abi.encodeCall(IPoolManager.take, (Currency.wrap(address(token1)), address(pool1C), ref.amounts[2])),
+            1
+        );
+
+        _assertChainMatches(legs, ref, 0);
+        _assertNothingParked();
     }
 
     /// @notice A split route merged into a V3 leg: token0 -> token1 on both versions, both outputs parked
@@ -904,12 +1026,12 @@ contract LobsterChainingTest is BatchSwapFixture {
         _assertNothingParked();
     }
 
-    /// @notice A convergent route merged into a V3 leg: token1 produced on V4 (from token0) and on V3
-    /// (from tokenC), spent together by one V3 leg: the PoolManager pays the V4 part to the pool, the
-    /// proxy the V3 part it holds
+    /// @notice A convergent route merged into a V3 leg: token1 produced on V4 (from native ETH) and on V3
+    /// (from tokenC), spent together by one V3 leg (for token0): the PoolManager pays the V4 part to the
+    /// pool, the proxy the V3 part it holds
     function test_convergentRoute_mergedIntoAV3Leg() public {
         SwapCalldata.Leg[] memory legs = _batch(
-            _in(E_V4_01, address(token0), 1e18, PARKED),
+            _in(E_V4_E1, ETH, 1e18, PARKED),
             _in(E_V3_1C, address(tokenC), 1e18, PARKED),
             _held(E_V3_01, address(token1), TO_CALLER)
         );
@@ -962,8 +1084,10 @@ contract LobsterChainingTest is BatchSwapFixture {
     function test_tokenThatOpensAnUnlock_chainsOnlyInAV3OnlyCall() public {
         UnlockingERC20 unlk = new UnlockingERC20(IPoolManager(address(manager)));
         _listAgainstToken0(unlk);
+        _openV3Pool(address(unlk), address(tokenC));
+        // Bought with token0, sold for tokenC: no leg brings back a token the call spent
         SwapCalldata.Leg memory buy = _v3Leg(address(token0), address(unlk), 1e18, PARKED);
-        SwapCalldata.Leg memory sell = _v3Held(address(unlk), address(token0), TO_CALLER);
+        SwapCalldata.Leg memory sell = _v3Held(address(unlk), address(tokenC), TO_CALLER);
 
         bytes memory v3Only = _packed(_batch(buy, sell));
         vm.prank(user);
@@ -1272,7 +1396,7 @@ contract LobsterChainingTest is BatchSwapFixture {
                 _in(E_V3_01, address(token0), 1e18, PARKED), // parks token1 in the proxy
                 _v3Leg(address(token0), address(evil), 1e18, PARKED), // delivering EVIL triggers the attack
                 _held(E_V3_1C, address(token1), TO_CALLER),
-                _v3Held(address(evil), address(token0), TO_CALLER)
+                _v3Held(address(evil), address(tokenC), TO_CALLER)
             )
         );
         vm.prank(user);
@@ -1305,7 +1429,7 @@ contract LobsterChainingTest is BatchSwapFixture {
             _batch(
                 _in(E_V4_01, address(token0), 1e18, PARKED), // parks token1 as credit
                 _v3Leg(address(token0), address(evil), 1e18, PARKED), // delivering EVIL triggers the attack
-                _v3Held(address(evil), address(token0), TO_CALLER),
+                _v3Held(address(evil), address(tokenC), TO_CALLER),
                 _held(E_V4_E1, address(token1), TO_CALLER)
             )
         );
@@ -1348,7 +1472,7 @@ contract LobsterChainingTest is BatchSwapFixture {
         // Fired when the proxy pays EVIL to its pool, in the HELD leg's callback: the proxy has already
         // cleared the pool it expects there, so the victim's call would complete whatever the attack did
         evil.armWithValue(
-            address(_v3PoolFor(address(token0), address(evil))),
+            address(_v3PoolFor(address(evil), address(tokenC))),
             address(proxy),
             abi.encodeCall(proxy.swap, (attack)),
             false,
@@ -1359,7 +1483,7 @@ contract LobsterChainingTest is BatchSwapFixture {
             _batch(
                 _in(E_V4_E1, ETH, 1e18, TO_CALLER), // spends 1 of the 1.5 ETH sent
                 _v3Leg(address(token0), address(evil), 1e18, PARKED),
-                _v3Held(address(evil), address(token0), TO_CALLER) // its payment to the pool fires the attack
+                _v3Held(address(evil), address(tokenC), TO_CALLER) // its payment to the pool fires the attack
             )
         );
         uint256 victimEth = user.balance;
@@ -1421,13 +1545,13 @@ contract LobsterChainingTest is BatchSwapFixture {
             _packed(
                 _batch(
                     _v3Leg(address(token0), address(evil), 1e18, PARKED),
-                    _v3Held(address(evil), address(token0), TO_CALLER)
+                    _v3Held(address(evil), address(tokenC), TO_CALLER)
                 )
             ),
             _packed(
                 _batch(
                     _v3Leg(address(token0), address(evil), 1e18, PARKED),
-                    _v3Held(address(evil), address(token0), TO_CALLER),
+                    _v3Held(address(evil), address(tokenC), TO_CALLER),
                     _in(E_V4_01, address(token0), 1e17, TO_CALLER)
                 )
             )
@@ -1512,9 +1636,9 @@ contract LobsterChainingTest is BatchSwapFixture {
         _assertChainMatchesManual(
             _batch(
                 _in(E_V4_01, address(token0), 1e18, TO_CALLER), // not parked
-                _in(E_V4_01, address(token1), 1e18, PARKED), // parks token0...
-                _in(E_V4_EC, address(tokenC), 1e18, TO_CALLER), // ...which this does not spend
-                _held(E_V3_01, address(token0), TO_CALLER) // a V3 leg does, paid by the PoolManager
+                _in(E_V4_01, address(token0), 1e18, PARKED), // parks token1...
+                _in(E_V4_EC, ETH, 1e18, TO_CALLER), // ...which this does not spend
+                _held(E_V3_1C, address(token1), TO_CALLER) // a V3 leg does, paid by the PoolManager
             )
         );
     }
@@ -1523,17 +1647,17 @@ contract LobsterChainingTest is BatchSwapFixture {
     /// hand-offs go through the PoolManager (it pays the V3 pool; the V3 pool pays it)
     function test_v3LegBetweenV4Legs_runsInTheSameUnlock() public {
         SwapCalldata.Leg[] memory legs = _batch(
-            _in(E_V4_01, address(token1), 1e18, PARKED), // -> token0
-            _held(E_V3_01, address(token0), PARKED), // -> token1
-            _held(E_V4_E1, address(token1), TO_CALLER) // -> ETH
+            _in(E_V4_01, address(token0), 1e18, PARKED), // -> token1
+            _held(E_V3_1C, address(token1), PARKED), // -> tokenC
+            _held(E_V4_EC, address(tokenC), TO_CALLER) // -> ETH
         );
         Reference memory ref = _reference(legs);
         vm.expectCall(
             address(manager),
-            abi.encodeCall(IPoolManager.take, (Currency.wrap(address(token0)), address(v3Pool), ref.amounts[0])),
+            abi.encodeCall(IPoolManager.take, (Currency.wrap(address(token1)), address(pool1C), ref.amounts[0])),
             1
         );
-        vm.expectCall(address(token1), abi.encodeCall(IERC20Minimal.transfer, (address(manager), ref.amounts[1])), 1);
+        vm.expectCall(address(tokenC), abi.encodeCall(IERC20Minimal.transfer, (address(manager), ref.amounts[1])), 1);
 
         _assertChainMatches(legs, ref, 0);
         _assertNothingParked();

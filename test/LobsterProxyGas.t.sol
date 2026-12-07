@@ -26,9 +26,18 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 /// (they targeted the five single-swap functions and `batchSwap(bytes[])` until those were replaced
 /// by `swap(bytes)`).
 ///
-/// Route graph (five pools, both versions, native ETH in the middle):
-///   token0 --V3--  token1 --V3--  tokenC
+/// Route graph (twelve pools, both versions, native ETH in the middle; in the edge names E is ETH, so
+/// the tokens skip that letter):
+///   token0 --V3--  token1 --V3--  tokenC --V3--  tokenD
 ///   token0 --V4--  token1 --V4--  ETH  --V4--  tokenC
+///                  token1 --V3--  tokenD
+///                  token1 --V4--  tokenD --V4--  tokenF --V3--  tokenG --V4--  tokenH --V4--  tokenI
+///
+/// No route comes back to a token one of its legs spent. Such a call loops, and a loop at pool prices
+/// loses fees, so it reverts with `LossyLoop` ({UniswapSwapProxy-_requireNoLossOnLoop}). tokenD gives
+/// tokenC a second V3 pool and token1 a third pool on each version, so the four-leg route, the convergent
+/// route and the splits each end on a token not yet spent. tokenF to tokenI let the eight-leg route visit
+/// nine different tokens.
 contract LobsterProxyGasTest is BatchSwapFixture {
     string constant GROUP = "LobsterProxyGas";
 
@@ -37,7 +46,23 @@ contract LobsterProxyGasTest is BatchSwapFixture {
     uint8 constant E_V4_01 = 2;
     uint8 constant E_V4_E1 = 3;
     uint8 constant E_V4_EC = 4;
+    uint8 constant E_V3_CD = 5;
+    uint8 constant E_V3_1D = 6;
+    uint8 constant E_V4_1D = 7;
+    uint8 constant E_V4_DF = 8;
+    uint8 constant E_V3_FG = 9;
+    uint8 constant E_V4_GH = 10;
+    uint8 constant E_V4_HI = 11;
     address constant ETH = address(0);
+
+    /// @notice A pool of the route graph
+    struct Edge {
+        address x;
+        address y;
+        bool v4;
+        /// @dev V4 only
+        ProxyPoolKey key;
+    }
 
     /// @notice One swap, independent of how the proxy encodes it
     struct Leg {
@@ -57,48 +82,41 @@ contract LobsterProxyGasTest is BatchSwapFixture {
     }
 
     MockERC20 tokenC;
-    ProxyPoolKey nativeKeyC;
+    MockERC20 tokenD;
+    MockERC20 tokenF;
+    MockERC20 tokenG;
+    MockERC20 tokenH;
+    MockERC20 tokenI;
+    mapping(uint8 edge => Edge) edges;
 
     function setUp() public override {
         super.setUp();
 
+        // The fixture's pools
+        _registerV3(E_V3_01, address(token0), address(token1));
+        _registerV4(E_V4_01, cleanKey);
+        _registerV4(E_V4_E1, nativeKey);
+
         // A third token: V3 token1/tokenC and V4 ETH/tokenC
-        tokenC = new MockERC20("Token C", "TKC", 18);
-        tokenC.mint(address(this), 100_000e18);
-        tokenC.approve(address(proxy), type(uint256).max);
-        tokenC.approve(address(lpRouter), type(uint256).max);
-        IUniswapV3FactoryMinimal(v3Factory).createPool(address(token1), address(tokenC), FEE);
-        IUniswapV3PoolMinimal pool1C = _v3PoolFor(address(token1), address(tokenC));
-        pool1C.initialize(SQRT_PRICE_1_1);
-        (address a, address b) =
-            address(token1) < address(tokenC) ? (address(token1), address(tokenC)) : (address(tokenC), address(token1));
-        _allow(address(this), proxy.v3Key(address(pool1C)), MINT);
-        proxy.mint(
-            MintParams({
-                token0: a,
-                token1: b,
-                fee: FEE,
-                tickLower: -TICK_RANGE,
-                tickUpper: TICK_RANGE,
-                amount0Desired: 1000e18,
-                amount1Desired: 1000e18,
-                amount0Min: 0,
-                amount1Min: 0,
-                recipient: address(this),
-                deadline: block.timestamp
-            })
-        );
-        PoolKey memory kc = _v4CoreKey(ETH, address(tokenC));
-        manager.initialize(kc, SQRT_PRICE_1_1);
-        _addV4Liquidity(kc, 10_000e18);
-        nativeKeyC = _toProxyKey(kc);
+        tokenC = _newToken("Token C", "TKC");
+        _newV3Pool(E_V3_1C, address(token1), address(tokenC));
+        _newV4Pool(E_V4_EC, ETH, address(tokenC));
 
-        tokenC.mint(user, 10_000e18);
-        vm.prank(user);
-        tokenC.approve(address(proxy), type(uint256).max);
+        // tokenD: V3 tokenC/tokenD, and V3 and V4 token1/tokenD
+        tokenD = _newToken("Token D", "TKD");
+        _newV3Pool(E_V3_CD, address(tokenC), address(tokenD));
+        _newV3Pool(E_V3_1D, address(token1), address(tokenD));
+        _newV4Pool(E_V4_1D, address(token1), address(tokenD));
 
-        _allow(user, proxy.v3Key(address(pool1C)), SWAP);
-        _allow(user, proxy.v4Key(nativeKeyC), SWAP);
+        // tokenF to tokenI: the rest of the eight-leg route, from tokenD
+        tokenF = _newToken("Token F", "TKF");
+        tokenG = _newToken("Token G", "TKG");
+        tokenH = _newToken("Token H", "TKH");
+        tokenI = _newToken("Token I", "TKI");
+        _newV4Pool(E_V4_DF, address(tokenD), address(tokenF));
+        _newV3Pool(E_V3_FG, address(tokenF), address(tokenG));
+        _newV4Pool(E_V4_GH, address(tokenG), address(tokenH));
+        _newV4Pool(E_V4_HI, address(tokenH), address(tokenI));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -183,13 +201,13 @@ contract LobsterProxyGasTest is BatchSwapFixture {
         _measureBatch("batch_chain_v4_v4", legs);
     }
 
-    /// @notice token0 -V3-> token1 -V4-> ETH -V4-> tokenC -V3-> token1
+    /// @notice token0 -V3-> token1 -V4-> ETH -V4-> tokenC -V3-> tokenD
     function test_gas_batch_route_v3_v4_v4_v3() public {
         Leg[] memory legs = new Leg[](4);
         legs[0] = _in(E_V3_01, address(token0), 1e18, true);
         legs[1] = _held(E_V4_E1, address(token1), true);
         legs[2] = _held(E_V4_EC, ETH, true);
-        legs[3] = _held(E_V3_1C, address(tokenC), false);
+        legs[3] = _held(E_V3_CD, address(tokenC), false);
         _measureBatch("batch_route_v3_v4_v4_v3", legs);
     }
 
@@ -204,37 +222,39 @@ contract LobsterProxyGasTest is BatchSwapFixture {
     }
 
     /// @notice A convergent route: token1 produced on V4 (from token0) and on V3 (from tokenC), the two
-    /// outputs merged and spent by one V3 leg, token1 -V3-> token0
+    /// outputs merged and spent by one V3 leg, token1 -V3-> tokenD
     function test_gas_batch_converge_v4_v3_then_v3() public {
         Leg[] memory legs = new Leg[](3);
         legs[0] = _in(E_V4_01, address(token0), 1e18, true);
         legs[1] = _in(E_V3_1C, address(tokenC), 1e18, true);
-        legs[2] = _held(E_V3_01, address(token1), false);
+        legs[2] = _held(E_V3_1D, address(token1), false);
         _measureBatch("batch_converge_v4_v3_then_v3", legs);
     }
 
-    /// @notice Eight chained legs alternating versions, revisiting pools:
-    /// token0 -V3-> token1 -V4-> ETH -V4-> tokenC -V3-> token1 -V4-> token0 -V3-> token1 -V4-> ETH -V4-> tokenC
+    /// @notice Eight chained legs alternating versions, through nine tokens and so eight different pools:
+    /// token0 -V3-> token1 -V4-> ETH -V4-> tokenC -V3-> tokenD -V4-> tokenF -V3-> tokenG -V4-> tokenH -V4-> tokenI
+    /// @dev A chain that uses a pool twice comes back to a token it spent, which loops and loses fees, so
+    /// this route no longer revisits pools as it did before the loss check on loops.
     function test_gas_batch_route_8_legs() public {
         Leg[] memory legs = new Leg[](8);
         legs[0] = _in(E_V3_01, address(token0), 1e18, true);
         legs[1] = _held(E_V4_E1, address(token1), true);
         legs[2] = _held(E_V4_EC, ETH, true);
-        legs[3] = _held(E_V3_1C, address(tokenC), true);
-        legs[4] = _held(E_V4_01, address(token1), true);
-        legs[5] = _held(E_V3_01, address(token0), true);
-        legs[6] = _held(E_V4_E1, address(token1), true);
-        legs[7] = _held(E_V4_EC, ETH, false);
+        legs[3] = _held(E_V3_CD, address(tokenC), true);
+        legs[4] = _held(E_V4_DF, address(tokenD), true);
+        legs[5] = _held(E_V3_FG, address(tokenF), true);
+        legs[6] = _held(E_V4_GH, address(tokenG), true);
+        legs[7] = _held(E_V4_HI, address(tokenH), false);
         _measureBatch("batch_route_8_legs", legs);
     }
 
-    /// @notice token0 -V3-> token1, split half on V3 to tokenC and the rest on V3 back to token0: the output
+    /// @notice token0 -V3-> token1, split half on V3 to tokenC and the rest on V3 to tokenD: the output
     /// waits in the proxy, which pays both pools. To compare with {test_gas_batch_chain_v3_v3}.
     function test_gas_batch_share_v3_then_v3() public {
         Leg[] memory legs = new Leg[](3);
         legs[0] = _in(E_V3_01, address(token0), 1e18, true);
         legs[1] = _half(E_V3_1C, address(token1), false);
-        legs[2] = _held(E_V3_01, address(token1), false);
+        legs[2] = _held(E_V3_1D, address(token1), false);
         _measureBatch("batch_share_v3_then_v3", legs);
     }
 
@@ -259,14 +279,14 @@ contract LobsterProxyGasTest is BatchSwapFixture {
         _measureBatch("batch_share_v3_then_v4", legs);
     }
 
-    /// @notice token0 -V4-> token1, split on V4 to ETH, V3 to tokenC, then V4 back to token0: all credit,
-    /// and the PoolManager pays the V3 pool
+    /// @notice token0 -V4-> token1, split on V4 to ETH, V3 to tokenC, then V4 to tokenD: all credit, and
+    /// the PoolManager pays the V3 pool
     function test_gas_batch_share_3_consumers_mixed() public {
         Leg[] memory legs = new Leg[](4);
         legs[0] = _in(E_V4_01, address(token0), 1e18, true);
         legs[1] = _half(E_V4_E1, address(token1), false);
         legs[2] = _half(E_V3_1C, address(token1), false);
-        legs[3] = _held(E_V4_01, address(token1), false);
+        legs[3] = _held(E_V4_1D, address(token1), false);
         _measureBatch("batch_share_3_consumers_mixed", legs);
     }
 
@@ -298,7 +318,81 @@ contract LobsterProxyGasTest is BatchSwapFixture {
         assertEq(token0.balanceOf(address(proxy)), 0, "proxy retained token0");
         assertEq(token1.balanceOf(address(proxy)), 0, "proxy retained token1");
         assertEq(tokenC.balanceOf(address(proxy)), 0, "proxy retained tokenC");
+        assertEq(tokenD.balanceOf(address(proxy)), 0, "proxy retained tokenD");
+        assertEq(tokenF.balanceOf(address(proxy)), 0, "proxy retained tokenF");
+        assertEq(tokenG.balanceOf(address(proxy)), 0, "proxy retained tokenG");
+        assertEq(tokenH.balanceOf(address(proxy)), 0, "proxy retained tokenH");
+        assertEq(tokenI.balanceOf(address(proxy)), 0, "proxy retained tokenI");
         assertEq(address(proxy).balance, 0, "proxy retained ETH");
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Route graph
+    // ---------------------------------------------------------------------------------------------
+
+    /// @dev A token funded and approved like the fixture's: by this contract for the proxy (V3 liquidity)
+    /// and the liquidity router (V4 liquidity), and by the user for the proxy
+    function _newToken(string memory name, string memory symbol) internal returns (MockERC20 token) {
+        token = new MockERC20(name, symbol, 18);
+        token.mint(address(this), 100_000e18);
+        token.approve(address(proxy), type(uint256).max);
+        token.approve(address(lpRouter), type(uint256).max);
+        token.mint(user, 10_000e18);
+        vm.prank(user);
+        token.approve(address(proxy), type(uint256).max);
+    }
+
+    /// @dev A V3 pool between `x` and `y` at price 1, with the fixture's V3 liquidity added through the
+    /// proxy, registered for the user's swaps and recorded as `edge`
+    function _newV3Pool(uint8 edge, address x, address y) internal {
+        (address a, address b) = x < y ? (x, y) : (y, x);
+        address pool = IUniswapV3FactoryMinimal(v3Factory).createPool(a, b, FEE);
+        IUniswapV3PoolMinimal(pool).initialize(SQRT_PRICE_1_1);
+        _allow(address(this), proxy.v3Key(pool), MINT);
+        proxy.mint(
+            MintParams({
+                token0: a,
+                token1: b,
+                fee: FEE,
+                tickLower: -TICK_RANGE,
+                tickUpper: TICK_RANGE,
+                amount0Desired: 1000e18,
+                amount1Desired: 1000e18,
+                amount0Min: 0,
+                amount1Min: 0,
+                recipient: address(this),
+                deadline: block.timestamp
+            })
+        );
+        _allow(user, proxy.v3Key(pool), SWAP);
+        _registerV3(edge, x, y);
+    }
+
+    /// @dev A hookless V4 pool between `x` and `y` at price 1, with the fixture's V4 liquidity (sent with
+    /// 10,000 ETH when one side is native, as the fixture does), registered for the user's swaps and
+    /// recorded as `edge`
+    function _newV4Pool(uint8 edge, address x, address y) internal {
+        (address a, address b) = x < y ? (x, y) : (y, x);
+        PoolKey memory key = _v4CoreKey(a, b);
+        manager.initialize(key, SQRT_PRICE_1_1);
+        _addV4Liquidity(key, a == ETH ? 10_000e18 : 0);
+        ProxyPoolKey memory proxyKey = _toProxyKey(key);
+        _allow(user, proxy.v4Key(proxyKey), SWAP);
+        _registerV4(edge, proxyKey);
+    }
+
+    function _registerV3(uint8 edge, address x, address y) internal {
+        Edge storage e = edges[edge];
+        e.x = x;
+        e.y = y;
+    }
+
+    function _registerV4(uint8 edge, ProxyPoolKey memory key) internal {
+        Edge storage e = edges[edge];
+        e.x = ProxyCurrency.unwrap(key.currency0);
+        e.y = ProxyCurrency.unwrap(key.currency1);
+        e.v4 = true;
+        e.key = key;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -336,10 +430,9 @@ contract LobsterProxyGasTest is BatchSwapFixture {
     }
 
     function _edgeTokens(uint8 edge) internal view returns (address, address) {
-        if (edge == E_V3_01 || edge == E_V4_01) return (address(token0), address(token1));
-        if (edge == E_V3_1C) return (address(token1), address(tokenC));
-        if (edge == E_V4_E1) return (ETH, address(token1));
-        return (ETH, address(tokenC));
+        Edge storage e = edges[edge];
+        require(e.x != e.y, "leg: unknown edge");
+        return (e.x, e.y);
     }
 
     function _tokenOut(Leg memory leg) internal view returns (address) {
@@ -348,16 +441,12 @@ contract LobsterProxyGasTest is BatchSwapFixture {
         return leg.tokenIn == x ? y : x;
     }
 
-    function _isV3(uint8 edge) internal pure returns (bool) {
-        return edge == E_V3_01 || edge == E_V3_1C;
+    function _isV3(uint8 edge) internal view returns (bool) {
+        return !edges[edge].v4;
     }
 
     function _v4KeyOf(uint8 edge) internal view returns (ProxyPoolKey memory) {
-        return edge == E_V4_01 ? cleanKey : edge == E_V4_E1 ? nativeKey : nativeKeyC;
-    }
-
-    function _v3PoolFor(address x, address y) internal view returns (IUniswapV3PoolMinimal) {
-        return IUniswapV3PoolMinimal(IUniswapV3FactoryMinimal(v3Factory).getPool(x, y, FEE));
+        return edges[edge].key;
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -24,8 +24,9 @@ abstract contract UniswapV3ProxyBase is Guards {
         assembly ("memory-safe") {
             mstore(0, 0x3850c7bd) // slot0()
             if iszero(staticcall(gas(), pool, 0x1c, 0x04, 0, 0x40)) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
+                let m := mload(0x40)
+                returndatacopy(m, 0, returndatasize())
+                revert(m, returndatasize())
             }
             if lt(returndatasize(), 0x40) {
                 mstore(0, 0x2bab4241) // NotAPool()

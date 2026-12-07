@@ -82,3 +82,21 @@ forge test --no-match-path "test/fork/**"
 
 The unit tests deploy their own Uniswap V3 (`test/Mocks/uniswapV3/`) and V4 PoolManager
 (`test/Mocks/uniswapV4/`) from bytecode, so they need no network.
+
+### Deploy
+
+`script/DeployLobsterProxy.s.sol` deploys `LobsterProxy` on Ethereum mainnet, Arbitrum One, Base or Sepolia,
+with the Uniswap addresses of that chain built in. `--rpc-url` takes `mainnet`, `arb1`, `base` or `sepolia`
+(`foundry.toml`, read from `RPC`, `ARBITRUM_RPC_URL`, `BASE_RPC_URL` and `SEPOLIA_RPC_URL` in `.env`).
+
+```bash
+# Simulation only: checks the chain's Uniswap contracts and runs the deployment locally, sends nothing
+forge script script/DeployLobsterProxy.s.sol --rpc-url sepolia
+
+# Deploy, and verify the source on the chain's explorer
+forge script script/DeployLobsterProxy.s.sol --rpc-url sepolia --account deployer --broadcast \
+  --verify --etherscan-api-key $ETHERSCAN_API_KEY
+```
+
+`--account` names a keystore created once with `cast wallet import deployer --interactive`
+(`--private-key` also works). Each run is recorded in `broadcast/DeployLobsterProxy.s.sol/<chain id>/`.
