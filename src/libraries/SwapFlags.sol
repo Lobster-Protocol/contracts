@@ -10,24 +10,25 @@ pragma solidity >=0.8.20;
 /// leg    : uint8 flags | uint8 tokenIn | uint8 tokenOut          indices into `tokens`
 ///          | uint24 fee
 ///          | int24 tickSpacing           V4 only
+///          | address hooks               HOOKS only
 ///          | uint128 amount              amountIn, or amountOut with EXACT_OUT; with HELD | SHARE, the
 ///                                        Q128 share; absent with HELD alone
 ///          | uint128 bound               amountOutMinimum, or amountInMaximum with EXACT_OUT
 ///          | uint160 sqrtPriceLimitX96   PRICE_LIMIT only
 /// ```
-/// Fields are big-endian and unpadded; a leg is 22 to 61 bytes. A leg's pool is the V3 pool of
-/// (tokenIn, tokenOut, fee), or the V4 pool of (tokenIn, tokenOut, fee, tickSpacing) with no hooks:
-/// hooks cannot be encoded. The direction follows from the tokens. There is no recipient either: an
-/// output goes to the caller, or with PARK stays with the proxy for a later HELD leg of the same call.
+/// Fields are big-endian and unpadded; a leg is 22 to 81 bytes. A leg's pool is the V3 pool of
+/// (tokenIn, tokenOut, fee), or the V4 pool of (tokenIn, tokenOut, fee, tickSpacing, hooks), hookless
+/// without HOOKS. For a dynamic-fee pool, `fee` is the PoolKey's: 0x800000. The direction follows from the
+/// tokens. There is no hook data: a hook always gets empty data. There is no recipient either: an output
+/// goes to the caller, or with PARK stays with the proxy for a later HELD leg of the same call.
 ///
 /// A call reverts with `MalformedSwap` unless: the token table fits; every leg fits and the data ends
 /// exactly where the last leg does; there is at least one leg and at most 255; no unknown flag is set;
-/// HELD is only used with exact input; SHARE is only used with HELD; a share is not 0; indices are in the
-/// table; a leg's two tokens differ; a V3 leg names no address(0); a PRICE_LIMIT is not 0. Amounts are
-/// uint128, and so must be what a HELD leg finds parked of its input, before any share is applied (checked
-/// when that leg runs, `MalformedSwap`); on V4 what a leg
-/// actually swaps must also fit in int128, which the PoolManager enforces. The deadline is a uint32
-/// timestamp.
+/// HELD is only used with exact input; SHARE is only used with HELD; a share is not 0; HOOKS is only used
+/// with V4; indices are in the table; a leg's two tokens differ; a V3 leg names no address(0); a PRICE_LIMIT
+/// is not 0. Amounts are uint128, and so must be what a HELD leg finds parked of its input, before any share
+/// is applied (checked when that leg runs, `MalformedSwap`); on V4 what a leg actually swaps must also fit
+/// in int128, which the PoolManager enforces. The deadline is a uint32 timestamp.
 ///
 /// List each token once: parked amounts are kept per table index, so a token listed twice is two
 /// separate balances, and a HELD leg spends only what was parked under its own index.
@@ -63,13 +64,19 @@ library SwapFlags {
     /// `MalformedSwap`; an input that rounds to 0 is `NothingHeld`. Since a share is below 1, it can never
     /// spend everything: the last consumer of a token uses plain HELD.
     uint8 internal constant SHARE = 0x20;
+    /// @notice V4 only: a `hooks` field follows `tickSpacing`, the hook contract of the leg's pool
+    /// (address(0) names the hookless pool, as without the flag). The PoolId covers it, so the caller must
+    /// have registered that very pool with that very hook. What the leg paid and received must also make a
+    /// price inside the caller's band, since a hook can charge more than the pool's tick shows
+    /// ({UniswapSwapProxy-_requirePricePaidInBand}).
+    uint8 internal constant HOOKS = 0x40;
 
-    uint8 internal constant ALL = V4 | EXACT_OUT | PARK | HELD | PRICE_LIMIT | SHARE;
+    uint8 internal constant ALL = V4 | EXACT_OUT | PARK | HELD | PRICE_LIMIT | SHARE | HOOKS;
 
     /// @notice The flag values a leg may have, as a bitmap: bit `f` is set if and only if `f` sets no unknown
-    /// flag, HELD does not come with EXACT_OUT, and SHARE comes with HELD. Checked in one shift, whatever
-    /// the leg. A test derives it from these rules.
-    uint256 internal constant VALID = 0x3300330033ff33ff;
+    /// flag, HELD does not come with EXACT_OUT, SHARE comes with HELD, and HOOKS comes with V4. Checked in
+    /// one shift, whatever the leg. A test derives it from these rules.
+    uint256 internal constant VALID = 0x2200220022aa22aa3300330033ff33ff;
 
     /// @notice Size of the header (deadline, tokenCount)
     uint256 internal constant HEADER_SIZE = 5;

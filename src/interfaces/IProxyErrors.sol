@@ -31,7 +31,8 @@ interface IProxyErrors {
     /// @notice Adding liquidity to, or swapping on, a pool the caller has set no price band for
     error PriceBandNotSet();
     /// @notice Adding liquidity or swapping while the pool's current tick is outside the caller's price
-    /// band, or a swap that would leave it outside
+    /// band, a swap (or a hook, on an add) that would leave it outside, or a swap on a hooked V4 pool whose
+    /// amounts, the hook's share and fees included, make a worse price than the band allows
     error PriceOutOfBand();
 
     // --- Swaps and mint
@@ -43,12 +44,10 @@ interface IProxyErrors {
     error TooMuchRequested();
     /// @notice `mint` deposited less than `amount0Min` / `amount1Min`
     error PriceSlippageCheck();
-    /// @notice A V4 pool with a hook; only `hooks == address(0)` is supported (`modifyLiquidityV4`;
-    /// `swap` cannot even encode one)
-    error HooksNotSupported();
     /// @notice `unlockCallback` called by someone other than the PoolManager
     error NotPoolManager();
-    /// @notice A pool or the PoolManager returned deltas of an impossible sign, or a V3 swap paid nothing
+    /// @notice A pool or the PoolManager returned deltas of an impossible sign, or a V3 swap paid nothing.
+    /// Also a V4 hook that took more than a swap's whole output.
     error UnexpectedDelta();
 
     // --- swap

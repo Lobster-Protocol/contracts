@@ -23,6 +23,8 @@ library SwapCalldata {
         uint24 fee;
         /// @dev V4 only
         int24 tickSpacing;
+        /// @dev V4 only: the pool's hook; address(0) for none, and then not encoded
+        address hooks;
         /// @dev amountIn, or amountOut with `exactOut`, or the share with `share`; not encoded with `held`
         /// alone
         uint128 amount;
@@ -60,11 +62,13 @@ library SwapCalldata {
     function encodeLeg(Leg memory leg, uint256 inIndex, uint256 outIndex) internal pure returns (bytes memory) {
         uint8 flags = (leg.v4 ? SwapFlags.V4 : 0) | (leg.exactOut ? SwapFlags.EXACT_OUT : 0)
             | (leg.park ? SwapFlags.PARK : 0) | (leg.held ? SwapFlags.HELD : 0)
-            | (leg.sqrtPriceLimitX96 != 0 ? SwapFlags.PRICE_LIMIT : 0) | (leg.share ? SwapFlags.SHARE : 0);
+            | (leg.sqrtPriceLimitX96 != 0 ? SwapFlags.PRICE_LIMIT : 0) | (leg.share ? SwapFlags.SHARE : 0)
+            | (leg.hooks != address(0) ? SwapFlags.HOOKS : 0);
         bytes memory out = bytes.concat(
             bytes1(flags), bytes1(SafeCast.toUint8(inIndex)), bytes1(SafeCast.toUint8(outIndex)), bytes3(leg.fee)
         );
         if (leg.v4) out = bytes.concat(out, _int24(leg.tickSpacing));
+        if (leg.hooks != address(0)) out = bytes.concat(out, bytes20(leg.hooks));
         if (!leg.held || leg.share) out = bytes.concat(out, bytes16(leg.amount));
         out = bytes.concat(out, bytes16(leg.bound));
         if (leg.sqrtPriceLimitX96 != 0) out = bytes.concat(out, bytes20(leg.sqrtPriceLimitX96));

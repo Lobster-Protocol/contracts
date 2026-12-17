@@ -18,7 +18,7 @@ import {TransferHelper} from "./libraries/uniswapV3/TransferHelper.sol";
 
 /// @notice One liquidity operation on a V4 position owned by the vault
 struct V4LiquidityOp {
-    /// @dev Hookless pools only
+    /// @dev With or without a hook. A hook always gets empty hook data.
     PoolKey key;
     int24 tickLower;
     int24 tickUpper;
@@ -63,12 +63,25 @@ struct V4LiquidityOp {
 /// - Only this contract's own calls can use its role to modify liquidity: {check}, the role's condition
 ///   on `modifyLiquidity`, allows a call only while `modifyLiquidityV4` is making one, through the
 ///   modifier that operation runs through. Any other member of the role is refused, even mid-operation,
-///   unless its code runs inside that call: a guard the owners installed on the modifier or the Safe.
-///   Never make such a guard a member of the role.
+///   unless its code runs inside that call: a guard the owners installed on the modifier or the Safe,
+///   or the pool's hook. Never make such a guard, or a hook, a member of the role.
 /// - Adding liquidity needs `PERMISSION_MINT` on the pool's V4 key (its PoolId) in the vault's own
 ///   {PoolRegistry} entries, and the pool's current tick inside the vault's price band for that key.
 ///   Removing and collecting never depend on the registry or the band: a vault can always exit, even
 ///   a pool it has de-registered.
+///
+/// HOOKS. A hooked pool is registered like any other: its PoolId covers its hook, so the vault's owners
+/// accept that very hook. What they accept with it:
+/// - the hook runs outside code in the middle of the operation, and may trade on any pool. So the band is
+///   checked again for each add when it runs, and on a hooked pool once more after it. What a hook does
+///   to its own pool's price and then undoes, inside one add, is not seen;
+/// - the hook may charge the vault on an add, and keep part of what a removal or a collect pays. Both are
+///   in the amounts the limits apply to, and nothing else caps them: give every operation on a hooked
+///   pool real limits;
+/// - THE HOOK CAN BLOCK EXITS. It may refuse a removal, or charge more of a currency than it pays out
+///   (`TooLittleReceived`), and no check here can undo that.
+/// An operation that removes or collects may name a pool the vault never registered, with any hook. That
+/// hook then runs, but the vault has no position there, so the PoolManager reverts the whole call.
 ///
 /// SETUP, per vault:
 /// - the vault approves this contract for the ERC20s it will provide as liquidity;
@@ -190,18 +203,12 @@ abstract contract UniswapV4LiquidityProxy is
         require(roles.rolesModifier != address(0), V4RolesNotSet());
         _requireRolesOf(roles.rolesModifier, msg.sender);
 
+        // Refuses a bad add before anything runs. Each add is checked again when it runs ({_modifyAsVault}).
         bool adds = false;
         for (uint256 i = 0; i < ops.length; i++) {
-            // A call is all or nothing: one invalid operation refuses the whole batch
-            // forge-lint: disable-next-line(require-revert-in-loop)
-            require(address(ops[i].key.hooks) == address(0), HooksNotSupported());
             if (ops[i].liquidityDelta > 0) {
                 adds = true;
-                bytes32 poolId = keccak256(abi.encode(ops[i].key));
-                (int24 minTick, int24 maxTick) = _requireAllowed(msg.sender, poolId, PERMISSION_MINT);
-                // Checked once, up front: the unlock below only modifies liquidity, which never moves
-                // a pool's price, so the tick read here is the one every operation runs at
-                _requireInBand(_currentTick(poolId), minTick, maxTick);
+                _requireAddAllowed(msg.sender, ops[i].key);
             }
         }
         // A call that adds liquidity counts once against the add cooldown, however many ranges it adds
@@ -254,7 +261,7 @@ abstract contract UniswapV4LiquidityProxy is
 
         // 1. The vault modifies its own positions
         for (uint256 i = 0; i < n; i++) {
-            (amounts0[i], amounts1[i]) = _modifyAsVault(rolesModifier, roleKey, ops[i]);
+            (amounts0[i], amounts1[i]) = _modifyAsVault(vault, rolesModifier, roleKey, ops[i]);
             count = _addCurrency(currencies, count, Currency.unwrap(ops[i].key.currency0));
             count = _addCurrency(currencies, count, Currency.unwrap(ops[i].key.currency1));
         }
@@ -281,8 +288,10 @@ abstract contract UniswapV4LiquidityProxy is
     // vault's own Roles modifier or to the PoolManager per operation or currency, and any failure
     // reverts the whole rebalance, which is all or nothing.
     // forge-lint: disable-start(require-revert-in-loop, calls-loop)
-    /// @dev The vault calls `modifyLiquidity` through its Roles modifier; checks the op's limits
+    /// @dev The vault calls `modifyLiquidity` through its Roles modifier; checks the op's limits, and for an
+    /// add the registry and the band
     function _modifyAsVault(
+        address vault,
         address rolesModifier,
         bytes32 roleKey,
         V4LiquidityOp memory op
@@ -290,9 +299,11 @@ abstract contract UniswapV4LiquidityProxy is
         private
         returns (int256 amount0, int256 amount1)
     {
+        // Checked again, not only up front: an earlier operation's hook may have moved this pool's price
+        if (op.liquidityDelta > 0) _requireAddAllowed(vault, op.key);
         // {check} says yes only while this flag is set. Until the call returns, the only code that runs
-        // is the vault's own modifier and Safe (with any guard its owners installed) and the
-        // PoolManager on a hookless pool: no token, nothing an outsider controls.
+        // is the vault's own modifier and Safe (with any guard its owners installed), the PoolManager
+        // and the pool's hook, if it has one: no token.
         _setModifying(true);
         (bool success, bytes memory returnData) = IRoles(rolesModifier)
             .execTransactionWithRoleReturnData(
@@ -319,12 +330,23 @@ abstract contract UniswapV4LiquidityProxy is
         // `shouldRevert` makes Roles revert on failure; a modifier that reports one without reverting is
         // refused too
         require(success, RolesCallFailed());
-        // callerDelta = the position's principal + the fees it was paid out (v4-core PoolManager)
+        // Adding liquidity never moves a pool's price, but the pool's own hook may have
+        if (op.liquidityDelta > 0 && address(op.key.hooks) != address(0)) _requireAddAllowed(vault, op.key);
+        // callerDelta = the position's principal + the fees it was paid out (v4-core PoolManager), less
+        // what the pool's hook took, if it has one
         (BalanceDelta callerDelta, BalanceDelta feesAccrued) = abi.decode(returnData, (BalanceDelta, BalanceDelta));
         amount0 = callerDelta.amount0();
         amount1 = callerDelta.amount1();
         _checkLimit(op.liquidityDelta, amount0, feesAccrued.amount0(), op.amount0Limit);
         _checkLimit(op.liquidityDelta, amount1, feesAccrued.amount1(), op.amount1Limit);
+    }
+
+    /// @dev Reverts unless `vault` registered the pool with `PERMISSION_MINT` and its current tick is inside
+    /// the vault's band for it
+    function _requireAddAllowed(address vault, PoolKey memory key) private view {
+        bytes32 poolId = keccak256(abi.encode(key));
+        (int24 minTick, int24 maxTick) = _requireAllowed(vault, poolId, PERMISSION_MINT);
+        _requireInBand(_currentTick(poolId), minTick, maxTick);
     }
 
     /// @dev The vault takes what it is owed, to itself, through its Roles modifier
@@ -460,10 +482,10 @@ abstract contract UniswapV4LiquidityProxy is
     ///   the executor added by mistake, is refused, removals included, even if an operation in
     ///   progress hands it control (through a token that runs outside code). The one exception is
     ///   code that runs inside this contract's call itself, a guard the owners installed on the
-    ///   modifier or the Safe: never make such a guard a member of the role. Without this check, such a
-    ///   member could add the vault's liquidity at a price outside the band or during the add cooldown;
-    /// - it is a plain call of `modifyLiquidity` on the PoolManager, with no value, a hookless pool
-    ///   and empty hook data;
+    ///   modifier or the Safe, or the pool's hook: never make either a member of the role. Without this
+    ///   check, such a member could add the vault's liquidity at a price outside the band or during the
+    ///   add cooldown;
+    /// - it is a plain call of `modifyLiquidity` on the PoolManager, with no value and empty hook data;
     /// - when it adds liquidity, the vault of that operation has `PERMISSION_MINT` on the pool.
     function check(
         address to,
@@ -501,7 +523,6 @@ abstract contract UniswapV4LiquidityProxy is
                 || !_isInt24(_calldataWord(data, 6))
         ) return (false, "Malformed calldata");
         if (_calldataWord(data, 9) != 0x140 || _calldataWord(data, 10) != 0) return (false, "Hook data not empty");
-        if (_calldataWord(data, 4) != 0) return (false, "Hooks not supported");
 
         // forge-lint: disable-next-line(unsafe-typecast)
         if (int256(_calldataWord(data, 7)) > 0) {

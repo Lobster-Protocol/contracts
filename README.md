@@ -34,7 +34,9 @@ Done by the vault's owners, as Safe transactions:
 
 1. Approve the proxy for the tokens the vault will trade or provide as liquidity.
 2. Register pools with `setPools(keys, permissions)`. Keys come from `v3Key(pool)` or `v4Key(poolKey)`;
-   permissions are `PERMISSION_MINT` (1), `PERMISSION_SWAP` (2), both (3), or 0 to remove a pool.
+   permissions are `PERMISSION_MINT` (1), `PERMISSION_SWAP` (2), both (3), or 0 to remove a pool. A V4 key
+   covers the pool's hook: read "HOOKS" in [`UniswapV4LiquidityProxy`](src/UniswapV4LiquidityProxy.sol) before
+   registering a pool that has one.
 3. Set a price band for each pool with `setPriceBand(key, minTick, maxTick)`. Without one, the pool can
    neither be swapped on nor minted into.
 4. For V4 liquidity, give the proxy a dedicated role on the vault's Roles modifier and call

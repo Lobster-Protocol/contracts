@@ -65,34 +65,28 @@ contract V4SwapTest is ForkBase {
     // Hooks
     // ---------------------------------------------------------------------------
 
-    /// @notice A hook cannot be encoded: a vault that registered only a hooked pool cannot swap on it,
-    /// and nothing runs
-    /// @dev The load-bearing V4 restriction. A hook runs outsider code inside the swap and can
-    /// rewrite the caller's balance delta, which would make it reachable code behind every standing
-    /// allowance this contract holds. A leg has no hooks field: (currencies, fee, tickSpacing) always
-    /// name the hookless pool's PoolId, so registering the hooked PoolId authorises nothing, and the
-    /// refusal happens before the unlock.
-    function test_hookedPoolCannotBeTargeted() public {
-        PoolKey memory hooked = _v4EthUsdc();
-        hooked.hooks = IHooks(makeAddr("someHook"));
-        _allow(approver, proxy.v4Key(hooked), SWAP); // registered: only the format can refuse it
-        _deny(approver, proxy.v4Key(_v4EthUsdc())); // and the hookless twin is not
-
+    /// @notice A leg that names a hook the vault did not register is refused, and nothing runs
+    /// @dev A hook runs outsider code inside the swap and can rewrite the caller's balance delta, so which
+    /// hooks may run is the owners' choice. The PoolId covers the hook: registering the live hookless pool
+    /// authorises no other pool on its currencies, and the refusal happens before the unlock.
+    function test_unregisteredHookCannotBeTargeted() public {
         uint256[4] memory before = _approverHoldings();
         uint256 ethBefore = approver.balance;
-        bytes memory data = _swapData(_one(_v4In(true, tradeWeth, 0)));
+        SwapCalldata.Leg memory leg = _v4In(true, tradeWeth, 0); // its hookless twin is registered
+        leg.hooks = makeAddr("someHook");
+        bytes memory data = _swapData(_one(leg));
 
         _expectUnlocks(0);
         vm.prank(approver);
         vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
         proxy.swap{value: tradeWeth}(data);
 
-        _assertApproverUntouched(before, "hooked pool");
+        _assertApproverUntouched(before, "unregistered hook");
         assertEq(approver.balance, ethBefore, "ETH left the caller on a refused swap");
     }
 
-    /// @notice Whatever the hook, registering a hooked pool never authorises a swap
-    function testFuzz_noHookedRegistrationAuthorisesASwap(address hook) public {
+    /// @notice Whatever the hook, registering a hooked pool never authorises a swap on its hookless twin
+    function testFuzz_noHookedRegistrationAuthorisesAHooklessSwap(address hook) public {
         vm.assume(hook != address(0));
         PoolKey memory hooked = _v4EthUsdc();
         hooked.hooks = IHooks(hook);
@@ -106,9 +100,9 @@ contract V4SwapTest is ForkBase {
         proxy.swap(data);
     }
 
-    /// @notice With the hookless pool registered as well, the same leg trades on the hookless pool;
-    /// the hooked pool is never touched
-    function test_hookedRegistration_legStillRunsOnTheHooklessPool() public {
+    /// @notice With both registered, a leg that names no hook trades on the hookless pool; the hooked pool is
+    /// never touched
+    function test_legWithoutHooks_runsOnTheHooklessPool() public {
         PoolKey memory hooked = _v4EthUsdc();
         hooked.hooks = IHooks(makeAddr("someHook"));
         bytes32 hookedId = proxy.v4Key(hooked);

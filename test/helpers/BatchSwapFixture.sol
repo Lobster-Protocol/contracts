@@ -243,6 +243,7 @@ abstract contract BatchSwapFixture is Test {
         (leg.tokenIn, leg.tokenOut) = zeroForOne ? (c0, c1) : (c1, c0);
         leg.fee = key.fee;
         leg.tickSpacing = key.tickSpacing;
+        leg.hooks = address(key.hooks);
         leg.amount = amountIn;
         leg.bound = minOut;
     }

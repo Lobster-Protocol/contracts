@@ -830,22 +830,29 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         assertEq(address(lobster).balance, 0, "proxy kept ETH");
     }
 
-    /// @notice A hook cannot be encoded: a leg on a hooked pool's currencies, fee and tick spacing is
-    /// a leg on the hookless pool. So registering the hooked pool's PoolId does not make it usable:
-    /// with only that registered, the leg is refused (PoolNotAllowed), alone or in a multi-leg call,
-    /// before any unlock. Replaces HooksNotSupported, which swap can no longer reach.
-    function test_hookedPool_isUnreachableEvenIfRegistered() public {
+    /// @notice A pool and its hooked twin (same currencies, fee and tick spacing) are two registry entries,
+    /// and neither authorizes the other: refused (PoolNotAllowed), alone or in a multi-leg call, before any
+    /// unlock. Swaps on a registered hooked pool are in LobsterV4Hooks.t.sol.
+    function test_hookedAndHooklessPools_areRegisteredSeparately() public {
         ProxyPoolKey memory hooked = cleanKey;
         hooked.hooks = ProxyIHooks(makeAddr("someHook"));
         bytes32 hookedId = lobster.v4Key(hooked);
+        assertTrue(hookedId != keys[E_V4_01], "fixture: the hooked pool has the hookless PoolId");
+        _expectUnlocks(0);
+        _expectNoV3Swap();
+
+        // Only the hookless pool registered
+        _assertLegNotAllowed(_v4In(hooked, true, 1e18, 0));
+
+        // Only the hooked one
         _setKey(hookedId, SWAP);
         _setKey(keys[E_V4_01], 0);
         assertEq(lobster.permissionsOf(user, hookedId), SWAP);
-        assertTrue(hookedId != keys[E_V4_01], "fixture: the hooked pool has the hookless PoolId");
+        _assertLegNotAllowed(_v4In(cleanKey, true, 1e18, 0));
+    }
 
-        SwapCalldata.Leg memory leg = _v4In(hooked, true, 1e18, 0); // the hooks field is not encoded
-        _expectUnlocks(0);
-        _expectNoV3Swap();
+    /// @dev `leg` is refused with PoolNotAllowed, alone and after a valid V3 leg
+    function _assertLegNotAllowed(SwapCalldata.Leg memory leg) internal {
         vm.startPrank(user);
         vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
         lobster.swap(_data(_batch(leg)));
@@ -854,17 +861,16 @@ contract LobsterProxyV4BatchTest is BatchSwapFixture {
         vm.stopPrank();
     }
 
-    /// @notice The other side of the same rule: with the hookless pool registered, the same leg runs,
-    /// on the hookless pool (the PoolManager is called with hooks = address(0)), whatever else the
-    /// vault registered
-    function test_v4Leg_alwaysTargetsTheHooklessPool() public {
+    /// @notice A leg without HOOKS runs on the hookless pool (the PoolManager is called with
+    /// hooks = address(0)), whatever else the vault registered
+    function test_v4LegWithoutHooks_targetsTheHooklessPool() public {
         ProxyPoolKey memory hooked = cleanKey;
         hooked.hooks = ProxyIHooks(makeAddr("someHook"));
         _setKey(lobster.v4Key(hooked), SWAP);
         ProxyPoolKey memory hookless = cleanKey;
 
         vm.expectCall(address(manager), abi.encodeWithSelector(IPoolManagerMinimal.swap.selector, hookless), 1);
-        uint256[] memory amounts = _swapAs(user, _batch(_v4In(hooked, true, 1e18, 0)));
+        uint256[] memory amounts = _swapAs(user, _batch(_v4In(cleanKey, true, 1e18, 0)));
         assertGt(amounts[0], 0, "the leg did not run");
     }
 }

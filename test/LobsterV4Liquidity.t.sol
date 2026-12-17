@@ -30,6 +30,8 @@ import {TransientStateLibrary} from "v4-core/src/libraries/TransientStateLibrary
 import {IProxyErrors} from "../src/interfaces/IProxyErrors.sol";
 import {LobsterProxyHarness} from "./helpers/LobsterProxyHarness.sol";
 import {PoolSwapTest} from "v4-core/src/test/PoolSwapTest.sol";
+import {IHooks} from "v4-core/src/interfaces/IHooks.sol";
+import {ScriptedHook} from "./Mocks/uniswapV4/ScriptedHook.sol";
 
 /// @notice A token that, the first time it is pulled with `transferFrom`, calls `target` with `attack`
 /// and records the outcome. It accepts ETH, so any ETH the proxy pays its caller reaches it and shows in
@@ -703,23 +705,6 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
     // Pools, limits, deadline, callback
     // ---------------------------------------------------------------------------
 
-    function test_hookedPool_isRejected() public {
-        ProxyPoolKey memory hooked = cleanKey;
-        hooked.hooks = ProxyIHooks(makeAddr("someHook"));
-        bytes32[] memory k = new bytes32[](1);
-        k[0] = lobster.v4Key(hooked);
-        uint8[] memory p = new uint8[](1);
-        p[0] = MINT;
-        vm.prank(address(a.safe));
-        lobster.setPools(k, p);
-
-        vm.expectCall(address(manager), abi.encodeWithSelector(IPoolManagerMinimal.unlock.selector), 0);
-        vm.expectRevert(IProxyErrors.HooksNotSupported.selector);
-        _asVault(a, _ops(_op(hooked, 1e18)));
-        vm.expectRevert(IProxyErrors.HooksNotSupported.selector);
-        _asVault(a, _ops(_op(cleanKey, 1e18), _op(hooked, -1e18)));
-    }
-
     function test_slippageLimits() public {
         V4LiquidityOp memory add = _op(cleanKey, 10e18);
         add.amount0Limit = 1e17; // 10e18 of liquidity over +-600 ticks needs ~0.3e18 of each token
@@ -986,6 +971,238 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
     }
 
     // ---------------------------------------------------------------------------
+    // Hooked pools
+    // ---------------------------------------------------------------------------
+
+    ScriptedHook hook;
+
+    /// @dev `cleanKey`'s twin with a {ScriptedHook}, same price, no liquidity, not registered
+    function _hookedPool() internal returns (ProxyPoolKey memory key) {
+        ScriptedHook code = new ScriptedHook();
+        hook = ScriptedHook(payable(address((uint160(0x4444) << 144) | code.FLAGS())));
+        vm.etch(address(hook), address(code).code);
+        hook.setManager(manager);
+        token0.mint(address(hook), 1000e18);
+        token1.mint(address(hook), 1000e18);
+        PoolKey memory core = _v4CoreKey(address(token0), address(token1));
+        core.hooks = IHooks(address(hook));
+        manager.initialize(core, SQRT_PRICE_1_1);
+        return _toProxyKey(core);
+    }
+
+    /// @dev The same, registered with MINT and any price allowed
+    function _registeredHookedPool() internal returns (ProxyPoolKey memory key) {
+        key = _hookedPool();
+        _registerOnLobster(address(a.safe), lobster.v4Key(key), MINT);
+    }
+
+    /// @dev Scripts the hook to push `key`'s price to `tick` with a swap of its own, from 0
+    function _hookWillPush(ProxyPoolKey memory key, int24 tick) internal {
+        PoolKey memory core = _v4CoreKey(address(token0), address(token1));
+        core.hooks = IHooks(address(key.hooks));
+        hook.tradeNext(
+            core,
+            IPoolManager.SwapParams({
+                zeroForOne: tick < 0, amountSpecified: -900e18, sqrtPriceLimitX96: TickMath.getSqrtRatioAtTick(tick)
+            })
+        );
+    }
+
+    /// @notice With a hook that changes nothing, adding, collecting and removing work as on the hookless twin,
+    /// through the production path; the vault owns the position, and the hook gets no hook data
+    function test_hooked_addCollectRemove() public {
+        ProxyPoolKey memory hooked = _registeredHookedPool();
+        (int256[] memory plain0, int256[] memory plain1) = _viaExecutor(a, _ops(_op(cleanKey, 10e18)), 0);
+
+        (int256[] memory a0, int256[] memory a1) = _viaExecutor(a, _ops(_op(hooked, 10e18)), 0);
+        assertEq(a0[0], plain0[0], "token0");
+        assertEq(a1[0], plain1[0], "token1");
+        assertEq(_liquidity(address(a.safe), hooked), 10e18, "the vault does not own the position");
+
+        _viaExecutor(a, _ops(_op(hooked, 0)), 0);
+        uint256[3] memory before = _bal(address(a.safe));
+        (a0, a1) = _viaExecutor(a, _ops(_op(hooked, -10e18)), 0);
+        uint256[3] memory nowHeld = _bal(address(a.safe));
+        assertGt(a0[0], 0, "nothing withdrawn");
+        _assertMoved(before[1], nowHeld[1], a0[0], "vault token0");
+        _assertMoved(before[2], nowHeld[2], a1[0], "vault token1");
+        assertEq(_liquidity(address(a.safe), hooked), 0, "position not removed");
+        assertEq(hook.befores(), 3, "before hooks");
+        assertEq(hook.afters(), 3, "after hooks");
+        assertEq(hook.lastSender(), address(a.safe), "the vault itself calls the PoolManager");
+        assertEq(hook.longestHookData(), 0, "hook data was sent");
+        _assertClean(a);
+    }
+
+    /// @notice Recording works on hooked pools, in the list of the hooked pool's own key
+    function test_hooked_recording() public {
+        ProxyPoolKey memory hooked = _registeredHookedPool();
+        vm.prank(address(a.safe));
+        liq.modifyLiquidityV4WithRecording(_ops(_op(hooked, 10e18)), vm.getBlockTimestamp());
+        assertEq(lobster.rangesOf(address(a.safe), lobster.v4Key(hooked)).length, 1, "not recorded");
+        assertEq(lobster.rangesOf(address(a.safe), lobster.v4Key(cleanKey)).length, 0, "recorded on the twin");
+    }
+
+    /// @notice Adding needs the hooked pool itself registered, not its hookless twin; exiting needs nothing
+    function test_hooked_registry() public {
+        ProxyPoolKey memory hooked = _hookedPool();
+        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
+        _asVault(a, _ops(_op(hooked, 1e18)));
+        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
+        _asVault(a, _ops(_op(cleanKey, 1e18), _op(hooked, 1e18)));
+
+        _registerOnLobster(address(a.safe), lobster.v4Key(hooked), MINT);
+        _asVault(a, _ops(_op(hooked, 1e18)));
+        _deregister(a, hooked);
+        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
+        _asVault(a, _ops(_op(hooked, 1e18)));
+        _asVault(a, _ops(_op(hooked, 0), _op(hooked, -1e18)));
+        assertEq(_liquidity(address(a.safe), hooked), 0, "a de-registered hooked pool cannot be exited");
+        _assertClean(a);
+    }
+
+    /// @notice What the hook charges is part of what the limits apply to, on both sides of an operation
+    function test_hooked_chargesCountAgainstTheLimits() public {
+        ProxyPoolKey memory hooked = _registeredHookedPool();
+        (int256[] memory q0, int256[] memory q1) = _quoteThenRevert(_ops(_op(hooked, 10e18)));
+        hook.chargeLiquidity(0.1e18, 0.1e18);
+
+        V4LiquidityOp memory add = _op(hooked, 10e18);
+        add.amount0Limit = SafeCast.toUint128(SafeCast.toUint256(-q0[0] + 0.1e18));
+        add.amount1Limit = SafeCast.toUint128(SafeCast.toUint256(-q1[0] + 0.1e18));
+        add.amount0Limit -= 1;
+        vm.expectRevert(IProxyErrors.TooMuchRequested.selector);
+        _asVault(a, _ops(add));
+        (add.amount0Limit, add.amount1Limit) = (add.amount0Limit + 1, add.amount1Limit - 1);
+        vm.expectRevert(IProxyErrors.TooMuchRequested.selector);
+        _asVault(a, _ops(add));
+        add.amount1Limit += 1;
+        uint256[3] memory before = _bal(address(a.safe));
+        _asVault(a, _ops(add));
+        uint256[3] memory nowHeld = _bal(address(a.safe));
+        _assertMoved(before[1], nowHeld[1], q0[0] - 0.1e18, "vault token0, charge included");
+        _assertMoved(before[2], nowHeld[2], q1[0] - 0.1e18, "vault token1, charge included");
+
+        // Removing pays the deposit back, less 1 unit of rounding and the charge
+        V4LiquidityOp memory remove = _op(hooked, -10e18);
+        remove.amount0Limit = SafeCast.toUint128(SafeCast.toUint256(-q0[0] - 0.1e18));
+        vm.expectRevert(IProxyErrors.TooLittleReceived.selector);
+        _asVault(a, _ops(remove));
+        remove.amount0Limit -= 1;
+        _asVault(a, _ops(remove));
+        _assertClean(a);
+    }
+
+    /// @notice A hook can stop the vault from exiting: by refusing, or by charging more of a currency than the
+    /// operation pays out, which the proxy refuses rather than have an exit cost the vault. The risk the
+    /// owners take when they register a hooked pool; de-registering it changes nothing.
+    function test_hooked_hookCanBlockExits() public {
+        ProxyPoolKey memory hooked = _registeredHookedPool();
+        _asVault(a, _ops(_op(hooked, 10e18)));
+
+        hook.refuseRemovals(true);
+        vm.expectRevert();
+        _asVault(a, _ops(_op(hooked, -10e18)));
+        hook.refuseRemovals(false);
+
+        hook.chargeLiquidity(1e18, 0);
+        vm.expectRevert(IProxyErrors.TooLittleReceived.selector);
+        _asVault(a, _ops(_op(hooked, -10e18)));
+        hook.chargeLiquidity(0, 0);
+
+        _asVault(a, _ops(_op(hooked, -10e18)));
+        _assertClean(a);
+    }
+
+    /// @notice A hook runs in the middle of a batch and can move the price of a pool a later operation adds
+    /// to. The band is checked again when that add runs, so it is refused, hookless pool or not.
+    function test_hooked_hookMovesALaterAddsPool() public {
+        ProxyPoolKey memory hooked = _registeredHookedPool();
+        _setBand(a, cleanKey, -100, 100);
+        _asVault(a, _ops(_op(hooked, 1e18), _op(cleanKey, 1e18))); // the hook quiet: fine
+
+        int24[2] memory pushes = [int24(-200), int24(200)];
+        int256[3] memory firsts = [int256(1e18), int256(0), int256(-1e18)]; // whatever the first operation
+        for (uint256 i = 0; i < 6; i++) {
+            _hookWillPush(cleanKey, pushes[i % 2]);
+            vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
+            _asVault(a, _ops(_op(hooked, firsts[i / 2]), _op(cleanKey, 1e18)));
+        }
+
+        // Pushed, but still inside the band
+        _hookWillPush(cleanKey, 50);
+        _asVault(a, _ops(_op(hooked, 1e18), _op(cleanKey, 1e18)));
+        assertEq(_v4Tick(cleanKey), 50, "the hook did not trade; proves nothing");
+        _assertClean(a);
+    }
+
+    /// @notice A hook that moves its own pool's price in the middle of the add is caught after it
+    function test_hooked_hookMovesItsOwnPool() public {
+        ProxyPoolKey memory hooked = _registeredHookedPool();
+        _asVault(a, _ops(_op(hooked, 10e18)));
+        _setBand(a, hooked, -100, 100);
+        _hookWillPush(hooked, -200);
+        vm.expectRevert(IProxyErrors.PriceOutOfBand.selector);
+        _asVault(a, _ops(_op(hooked, 1e18)));
+
+        _hookWillPush(hooked, -50);
+        _asVault(a, _ops(_op(hooked, 1e18)));
+        assertEq(_v4Tick(hooked), -50, "the hook did not trade; proves nothing");
+
+        // An exit never looks at the price, even one its own hook moves
+        _hookWillPush(hooked, -500);
+        _asVault(a, _ops(_op(hooked, -11e18)));
+        assertEq(_v4Tick(hooked), -500, "the hook did not trade; proves nothing");
+        _assertClean(a);
+    }
+
+    /// @notice Removing and collecting never check the registry, so a malicious executor can name any hook in
+    /// the world and have it run. The vault has no position there, so the whole call reverts, and with it
+    /// everything the hook did.
+    function test_hooked_unregisteredHookGainsNothing() public {
+        ProxyPoolKey memory hooked = _hookedPool();
+        int256[2] memory deltas = [int256(0), int256(-1)];
+        vm.expectCall(address(hook), abi.encodeWithSelector(IHooks.beforeRemoveLiquidity.selector), 2);
+        for (uint256 i = 0; i < 2; i++) {
+            V4LiquidityOp[] memory ops = _ops(_op(cleanKey, 1e18), _op(hooked, deltas[i]));
+            _hookWillPush(cleanKey, 1000);
+            uint256[3] memory before = _bal(address(a.safe));
+            vm.expectRevert();
+            _asVault(a, ops);
+            uint256[3] memory nowHeld = _bal(address(a.safe));
+            for (uint256 j = 0; j < 3; j++) {
+                assertEq(nowHeld[j], before[j], "the vault's balance moved");
+            }
+            assertEq(_v4Tick(cleanKey), 0, "the hook's trade was kept");
+            assertEq(_liquidity(address(a.safe), cleanKey), 0, "the first operation was kept");
+        }
+    }
+
+    /// @notice A hook that tries to use the vault's setup while it runs, at the one moment `check` says yes:
+    /// it is not a member of the proxy's role, and the proxy's entry points are locked
+    function test_hooked_hookCannotUseTheVaultsRoles() public {
+        ProxyPoolKey memory hooked = _registeredHookedPool();
+        bytes memory steal = abi.encodeCall(
+            a.roles.execTransactionWithRole,
+            (address(manager), 0, _modifyCalldata(cleanKey, 50e18), Operation.Call, ROLE_PROXY, true)
+        );
+        hook.callNext(address(a.roles), steal);
+        _asVault(a, _ops(_op(hooked, 1e18)));
+        assertEq(hook.callsMade(), 1, "the hook did not call; proves nothing");
+        assertFalse(hook.callSucceeded(), "the hook used the vault's role");
+        assertEq(hook.callReturned(), abi.encodeWithSelector(MockRoles.NotAuthorized.selector, address(hook)));
+
+        hook.callNext(address(liq), _call(_ops(_op(cleanKey, 50e18))));
+        _asVault(a, _ops(_op(hooked, 0)));
+        assertEq(hook.callsMade(), 2, "the hook did not call; proves nothing");
+        assertFalse(hook.callSucceeded(), "the hook re-entered the proxy");
+        assertEq(hook.callReturned(), abi.encodeWithSelector(IProxyErrors.ReentrancyGuardReentrantCall.selector));
+
+        assertEq(_liquidity(address(a.safe), cleanKey), 0, "the hook added the vault's liquidity");
+        _assertClean(a);
+    }
+
+    // ---------------------------------------------------------------------------
     // The Roles custom condition
     // ---------------------------------------------------------------------------
 
@@ -1099,7 +1316,12 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         ProxyPoolKey memory hooked = nativeKey;
         hooked.hooks = ProxyIHooks(makeAddr("someHook"));
         (ok, why) = _check(pm, 0, _modifyCalldata(hooked, -1), 0);
-        _assertVerdict(ok, why, false, "Hooks not supported");
+        _assertVerdict(ok, why, true, 0); // an exit, like on any pool
+        (ok, why) = _check(pm, 0, _modifyCalldata(hooked, 1), 0);
+        _assertVerdict(ok, why, false, "Pool not allowed"); // its hookless twin's registration is not its own
+        _registerOnLobster(address(a.safe), lobster.v4Key(hooked), MINT);
+        (ok, why) = _check(pm, 0, _modifyCalldata(hooked, 1), 0);
+        _assertVerdict(ok, why, true, 0);
 
         bytes memory wrongSelector = bytes.concat(good);
         wrongSelector[0] = 0xff;
@@ -1156,11 +1378,11 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         assertTrue(success, "check reverted");
         (bool ok, bytes32 why) = abi.decode(ret, (bool, bytes32));
         if (!viaModifier) _assertVerdict(ok, why, false, NOT_PROXY_CALL);
-        // Whatever the byte, an allowed call still decodes to a hookless, registered add or an exit
+        // Whatever the byte, an allowed call still decodes to a registered add or an exit, with no hook data
         if (ok) {
-            (ProxyPoolKey memory key, ModifyLiquidityParams memory params,) =
+            (ProxyPoolKey memory key, ModifyLiquidityParams memory params, bytes memory hookData) =
                 abi.decode(_tail(data), (ProxyPoolKey, ModifyLiquidityParams, bytes));
-            assertEq(address(key.hooks), address(0));
+            assertEq(hookData.length, 0);
             if (params.liquidityDelta > 0) {
                 assertEq(lobster.permissionsOf(address(a.safe), lobster.v4Key(key)) & MINT, MINT);
             }

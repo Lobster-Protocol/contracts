@@ -11,13 +11,10 @@ import {IUnlockCallback} from "../src/interfaces/uniswapV4/IUnlockCallback.sol";
 import {IUniswapV3PoolMinimal} from "../src/interfaces/uniswapV3/IUniswapV3PoolMinimal.sol";
 
 import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
-import {IHooks} from "v4-core/src/interfaces/IHooks.sol";
 import {PoolKey} from "v4-core/src/types/PoolKey.sol";
 import {Currency} from "v4-core/src/types/Currency.sol";
 import {PoolId} from "v4-core/src/types/PoolId.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
-import {Hooks} from "v4-core/src/libraries/Hooks.sol";
-import {DeltaReturningHook} from "v4-core/src/test/DeltaReturningHook.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 // solmate's mock, like the fixture's tokens (see BatchSwapFixture)
 import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
@@ -27,53 +24,16 @@ contract CannotReceiveEth {}
 
 /// @notice LobsterProxy's V4 single swaps against a real PoolManager. A single swap is a one-leg `swap`
 /// call ({SwapCalldata}); the suite covers exact input and output, native ETH in and out with refunds,
-/// slippage bounds, the deadline, price bands, and why hooked pools are out of reach. The user (the
-/// vault) has registered every pool, including the hooked one, so it is the proxy's own logic that is
-/// under test here, not the registry.
-/// @dev On the shared {BatchSwapFixture} (hookless token0/token1 and ETH/token1 V4 pools), plus a hooked
-/// pool on the same currencies, fee and tickSpacing as `cleanKey`: initialized, with real liquidity, and
-/// with a DeltaReturningHook attached.
+/// slippage bounds, the deadline and price bands, on hookless pools (LobsterV4Hooks.t.sol has the hooked
+/// ones). The user (the vault) has registered every pool, so it is the proxy's own logic that is under test
+/// here, not the registry.
+/// @dev On the shared {BatchSwapFixture} (hookless token0/token1 and ETH/token1 V4 pools).
 contract LobsterV4SwapTest is BatchSwapFixture {
     /// @dev UniswapSwapProxy's TO_MANAGER: the bit of a leg's band word, in the swap unlock payload, that
     /// sends that V3 leg's parked output straight to the PoolManager
     uint256 constant TO_MANAGER = 1 << 48;
 
-    DeltaReturningHook public hook;
-    /// @dev token0 / token1, same fee and tickSpacing as `cleanKey`, DeltaReturningHook attached
-    ProxyPoolKey public hookedKey;
     address public attacker = makeAddr("attacker");
-
-    function setUp() public override {
-        super.setUp();
-
-        // A v4 hook's ADDRESS encodes which callbacks it implements, so it has to be placed at an
-        // address whose low bits match its permissions.
-        uint160 flags = uint160(
-            Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG
-                | Hooks.AFTER_SWAP_RETURNS_DELTA_FLAG
-        );
-        address hookAddr = address(uint160(0x4444 << 144) | flags);
-        deployCodeTo("DeltaReturningHook.sol:DeltaReturningHook", abi.encode(IPoolManager(address(manager))), hookAddr);
-        hook = DeltaReturningHook(hookAddr);
-
-        PoolKey memory hooked = PoolKey({
-            currency0: Currency.wrap(address(token0)),
-            currency1: Currency.wrap(address(token1)),
-            fee: FEE,
-            tickSpacing: TICK_SPACING,
-            hooks: IHooks(hookAddr)
-        });
-        manager.initialize(hooked, SQRT_PRICE_1_1);
-        _addV4Liquidity(hooked, 0);
-        hookedKey = _toProxyKey(hooked);
-
-        // The hook needs its own funds to settle any negative delta it creates
-        token0.mint(address(hook), 100_000e18);
-        token1.mint(address(hook), 100_000e18);
-
-        // The vault registers the hooked pool too, with any price allowed, like the fixture's pools
-        _allow(user, proxy.v4Key(hookedKey), SWAP);
-    }
 
     // ---------------------------------------------------------------------------
     // Helpers
@@ -88,16 +48,6 @@ contract LobsterV4SwapTest is BatchSwapFixture {
     function _swapWithValue(SwapCalldata.Leg[] memory legs, uint256 value) internal returns (uint256[] memory) {
         vm.prank(user);
         return proxy.swap{value: value}(_data(legs));
-    }
-
-    /// @dev Sets `user`'s permissions for `key`; 0 de-registers it (its band stays as it is)
-    function _register(ProxyPoolKey memory key, uint8 permissions) internal {
-        bytes32[] memory keys = new bytes32[](1);
-        keys[0] = proxy.v4Key(key);
-        uint8[] memory perms = new uint8[](1);
-        perms[0] = permissions;
-        vm.prank(user);
-        proxy.setPools(keys, perms);
     }
 
     function _setBand(ProxyPoolKey memory key, int24 minTick, int24 maxTick) internal {
@@ -128,12 +78,6 @@ contract LobsterV4SwapTest is BatchSwapFixture {
     function _expectNothingRuns() internal {
         _expectUnlocks(0);
         vm.expectCall(address(manager), abi.encodeWithSelector(IPoolManager.swap.selector), 0);
-    }
-
-    /// @dev From here to the end of the test: the hook is never called
-    function _expectHookNeverCalled() internal {
-        vm.expectCall(address(hook), abi.encodeWithSelector(IHooks.beforeSwap.selector), 0);
-        vm.expectCall(address(hook), abi.encodeWithSelector(IHooks.afterSwap.selector), 0);
     }
 
     /// @dev `who`'s ETH, token0 and token1, indexed as {_slot}
@@ -177,19 +121,6 @@ contract LobsterV4SwapTest is BatchSwapFixture {
         if (kind == 2) return (_v4In(nativeKey, true, amount, 0), amount + bound(seed >> 144, 0, 1e18));
         if (kind == 3) return (_v4Out(nativeKey, true, amount, type(uint128).max), 2 * uint256(amount));
         return (_v4In(nativeKey, false, amount, 0), 0);
-    }
-
-    /// @dev The premise of the hooked-pool tests: the vault really did register the hooked PoolId, which
-    /// is not the hookless pool's, with SWAP, and with a band (`bandSet`) or, in a test that clears it on
-    /// purpose, with none. So a refusal comes from a leg being unable to name the hooked pool, never from
-    /// the registry missing it.
-    function _assertHookedPoolRegistered(bool bandSet) internal view {
-        bytes32 hookedId = proxy.v4Key(hookedKey);
-        assertTrue(hookedId != proxy.v4Key(cleanKey), "fixture: the hooked PoolId is the hookless one");
-        assertEq(proxy.permissionsOf(user, hookedId), SWAP, "fixture: the hooked pool is not registered");
-        (int24 lo, int24 hi) = proxy.priceBandOf(user, hookedId);
-        if (bandSet) assertLt(lo, hi, "fixture: the hooked pool has no band");
-        else assertTrue(lo == 0 && hi == 0, "fixture: the hooked pool's band is not cleared");
     }
 
     /// @dev The `unlockCallback` calldata the PoolManager sends the proxy while `user` runs `legs` with
@@ -324,120 +255,6 @@ contract LobsterV4SwapTest is BatchSwapFixture {
         assertEq(balBefore - token0.balanceOf(user), amountIn, "input accounting mismatch");
         assertLe(amountIn, 2e18, "exceeded amountInMaximum");
         _assertProxyHoldsNothing();
-    }
-
-    // ---------------------------------------------------------------------------
-    // Hooked pools are out of reach: a leg cannot name a hook
-    // ---------------------------------------------------------------------------
-
-    /// @notice A leg cannot encode a hook, so a swap on the hooked pool's currencies, fee and tickSpacing
-    /// targets the hookless pool. `hookedKey` is a fully initialized pool with real liquidity that the
-    /// vault registered, so this proves its registration authorizes nothing: with the hookless pool
-    /// de-registered the swap is refused before anything runs.
-    function test_swap_v4ExactIn_cannotReachAHookedPool() public {
-        _register(cleanKey, 0);
-        uint256 balBefore = token0.balanceOf(user);
-        uint160 hookedPrice = _sqrtPriceOf(hookedKey);
-        _expectNothingRuns();
-        _expectHookNeverCalled();
-
-        _assertHookedPoolRegistered({bandSet: true});
-        vm.prank(user);
-        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
-        proxy.swap(_data(_batch(_v4In(hookedKey, true, 1e18, 0))));
-
-        assertEq(token0.balanceOf(user), balBefore, "caller lost funds");
-        assertEq(_sqrtPriceOf(hookedKey), hookedPrice, "the hooked pool was traded");
-    }
-
-    /// @notice Same for exact output
-    function test_swap_v4ExactOut_cannotReachAHookedPool() public {
-        _register(cleanKey, 0);
-        uint256 balBefore = token0.balanceOf(user);
-        uint160 hookedPrice = _sqrtPriceOf(hookedKey);
-        _expectNothingRuns();
-        _expectHookNeverCalled();
-
-        _assertHookedPoolRegistered({bandSet: true});
-        vm.prank(user);
-        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
-        proxy.swap(_data(_batch(_v4Out(hookedKey, true, 1e18, 2e18))));
-
-        assertEq(token0.balanceOf(user), balBefore, "caller lost funds");
-        assertEq(_sqrtPriceOf(hookedKey), hookedPrice, "the hooked pool was traded");
-    }
-
-    /// @notice The hostile-hook attack hooked pools were refused for: `hookDeltaUnspecified` from
-    /// afterSwap is an unbounded int128 applied straight to the swap's "unspecified" currency, which for
-    /// an exact-input swap is the OUTPUT, so a hook can keep what the swapper should receive. Proven
-    /// unreachable: with only the hooked pool registered the swap is refused, and with the hookless pool
-    /// registered too the swap runs there, the hook is never called and the output arrives whole.
-    function test_hostileHookCannotSkimTheOutput() public {
-        hook.setDeltaUnspecifiedAfterSwap(5e18); // would take 5 token1 out of the swapper's output
-        uint256 t0Before = token0.balanceOf(user);
-        uint256 t1Before = token1.balanceOf(user);
-        uint160 hookedPrice = _sqrtPriceOf(hookedKey);
-        uint160 cleanPrice = _sqrtPriceOf(cleanKey);
-        _expectHookNeverCalled();
-
-        // amountOutMinimum is deliberately zero here: the registry, not the slippage bound, is what has
-        // to stop this
-        _register(cleanKey, 0);
-        _assertHookedPoolRegistered({bandSet: true});
-        vm.prank(user);
-        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
-        proxy.swap(_data(_batch(_v4In(hookedKey, true, 1e18, 0))));
-        assertEq(token0.balanceOf(user), t0Before, "victim paid");
-        assertEq(token1.balanceOf(user), t1Before, "victim's balance changed");
-
-        _register(cleanKey, SWAP);
-        _assertHookedPoolRegistered({bandSet: true});
-        uint256 amountOut = _swapAs(user, _batch(_v4In(hookedKey, true, 1e18, 0)))[0];
-        assertGt(amountOut, 0, "no output");
-        assertEq(token1.balanceOf(user) - t1Before, amountOut, "output not delivered whole");
-        assertEq(t0Before - token0.balanceOf(user), 1e18, "input pulled != amountIn");
-        assertEq(_sqrtPriceOf(hookedKey), hookedPrice, "the hooked pool was traded");
-        assertLt(_sqrtPriceOf(cleanKey), cleanPrice, "the swap did not run on the hookless pool");
-        _assertProxyHoldsNothing();
-    }
-
-    /// @notice Hooked pools must be out of reach even when the hook is entirely benign, so that support
-    /// is a deliberate decision rather than a function of what the hook happens to do: a registered
-    /// hooked pool with a passive hook authorizes no swap either
-    function test_rejectsHookedPoolEvenWhenHookIsPassive() public {
-        hook.setDeltaSpecified(0);
-        hook.setDeltaUnspecifiedBeforeSwap(0);
-        hook.setDeltaUnspecifiedAfterSwap(0);
-        _register(cleanKey, 0);
-        _expectNothingRuns();
-        _expectHookNeverCalled();
-
-        _assertHookedPoolRegistered({bandSet: true});
-        vm.prank(user);
-        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
-        proxy.swap(_data(_batch(_v4In(hookedKey, true, 1e18, 0))));
-        vm.prank(user);
-        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
-        proxy.swap(_data(_batch(_v4Out(hookedKey, true, 1e18, 2e18))));
-    }
-
-    /// @notice Hooked pools used to be refused for being hooked, whatever their band. Now no leg reaches
-    /// them, so their registry entries, bands included, never decide anything: a swap on the same
-    /// currencies, fee and tickSpacing is checked against the hookless pool's entry only
-    function test_v4Swap_hookedPoolsEntryIsNeverConsulted() public {
-        // The hooked pool's band cleared: irrelevant, the swap runs on the hookless pool
-        _setBand(hookedKey, 0, 0);
-        _assertHookedPoolRegistered({bandSet: false});
-        uint256 amountOut = _swapAs(user, _batch(_v4In(hookedKey, true, 1e18, 0)))[0];
-        assertGt(amountOut, 0, "the hooked pool's band blocked a hookless swap");
-
-        // The hooked pool's band wide open, the hookless pool's cleared: refused, for the hookless one
-        _setBand(hookedKey, TickMath.MIN_TICK, TickMath.MAX_TICK);
-        _setBand(cleanKey, 0, 0);
-        _assertHookedPoolRegistered({bandSet: true});
-        vm.prank(user);
-        vm.expectRevert(IProxyErrors.PriceBandNotSet.selector);
-        proxy.swap(_data(_batch(_v4In(hookedKey, true, 1e18, 0))));
     }
 
     // ---------------------------------------------------------------------------
