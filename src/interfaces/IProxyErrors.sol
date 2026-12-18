@@ -73,7 +73,8 @@ interface IProxyErrors {
     /// @notice A `swap` call before the caller's swap cooldown has run out. A call that loops does not
     /// wait while the caller keeps the loss check on.
     error SwapCooldownActive();
-    /// @notice Adding liquidity before the caller's add cooldown has run out
+    /// @notice Adding liquidity once the caller has made all the adds in a row its add cooldown allows
+    /// (`addsPerCooldown`, one by default), before that cooldown has run out since the last
     error AddCooldownActive();
 
     // --- V4 liquidity
