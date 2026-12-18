@@ -18,7 +18,7 @@ import {PositionRecorder, Range} from "./base/PositionRecorder.sol";
 /// position belongs to the recipient inside the pool itself; there is no NFT. Entry points: `mint`,
 /// and `mintWithRecording`, which also lists the range ({PositionRecorder}). Both mint only on a pool
 /// the caller registered with `PERMISSION_MINT` ({PoolRegistry}), inside its price band, to itself, and
-/// only once its add cooldown has run out ({VaultSettings}).
+/// only when its add cooldown allows ({VaultSettings}).
 /// @dev Abstract on purpose: this is a mixin combined into {LobsterProxy}, which owns the
 /// constructor. Deploy {LobsterProxy} rather than this.
 abstract contract UniswapV3MintProxy is

@@ -28,6 +28,7 @@ import {PoolId} from "v4-core/src/types/PoolId.sol";
 import {StateLibrary} from "v4-core/src/libraries/StateLibrary.sol";
 import {TransientStateLibrary} from "v4-core/src/libraries/TransientStateLibrary.sol";
 import {IProxyErrors} from "../src/interfaces/IProxyErrors.sol";
+import {MintParams} from "../src/interfaces/uniswapV3/IUniswapV3MintCallback.sol";
 import {LobsterProxyHarness} from "./helpers/LobsterProxyHarness.sol";
 import {PoolSwapTest} from "v4-core/src/test/PoolSwapTest.sol";
 import {IHooks} from "v4-core/src/interfaces/IHooks.sol";
@@ -1781,12 +1782,20 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
     // ---------------------------------------------------------------------------
 
     function _setCooldowns(Vault memory v, uint32 swapCooldown, uint32 addCooldown) internal {
+        _setCooldowns(v, swapCooldown, addCooldown, 0);
+    }
+
+    function _setCooldowns(Vault memory v, uint32 swapCooldown, uint32 addCooldown, uint8 addsPerCooldown) internal {
         vm.prank(address(v.safe));
-        liq.setCooldowns(swapCooldown, addCooldown);
+        liq.setCooldowns(swapCooldown, addCooldown, addsPerCooldown);
     }
 
     function _lastAdd(Vault memory v) internal view returns (uint32 lastAdd) {
-        (,,, lastAdd) = liq.cooldownsOf(address(v.safe));
+        (,,, lastAdd,,) = liq.cooldownsOf(address(v.safe));
+    }
+
+    function _recentAdds(Vault memory v) internal view returns (uint8 recentAdds) {
+        (,,,,, recentAdds) = liq.cooldownsOf(address(v.safe));
     }
 
     /// @notice A call that adds liquidity, to any number of ranges, starts the add cooldown once. Until
@@ -1822,6 +1831,51 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
         vm.warp(t0 + 1200);
         _viaExecutor(a, _ops(_op(cleanKey, 1e18)), 0);
         assertEq(_lastAdd(a), t0 + 1200, "lastAdd not moved on");
+        _assertClean(a);
+    }
+
+    /// @notice With several adds per cooldown, a `modifyLiquidityV4` call still counts once in the
+    /// row, however many ranges it adds to, and V3 mints count in the same row
+    function test_addsPerCooldown_v4CallsCountOnce_andShareTheRowWithV3() public {
+        // The vault may also mint on the V3 pool
+        bytes32[] memory keys = new bytes32[](1);
+        keys[0] = lobster.v3Key(address(v3Pool));
+        uint8[] memory perms = new uint8[](1);
+        perms[0] = MINT;
+        vm.startPrank(address(a.safe));
+        lobster.setPools(keys, perms);
+        lobster.setPriceBand(keys[0], TickMath.MIN_TICK, TickMath.MAX_TICK);
+        vm.stopPrank();
+        MintParams memory v3Mint = MintParams({
+            token0: address(token0),
+            token1: address(token1),
+            fee: FEE,
+            tickLower: LOWER,
+            tickUpper: UPPER,
+            amount0Desired: 1e18,
+            amount1Desired: 1e18,
+            amount0Min: 0,
+            amount1Min: 0,
+            recipient: address(a.safe),
+            deadline: vm.getBlockTimestamp()
+        });
+
+        _setCooldowns(a, 0, 1200, 3);
+        _asVault(a, _ops(_op(cleanKey, 10e18), _op(cleanKey, -1200, 1200, 5e18)));
+        assertEq(_recentAdds(a), 1, "a call adding to two ranges did not count once");
+        _viaExecutor(a, _ops(_op(cleanKey, 1e18)), 0);
+        vm.prank(address(a.safe));
+        lobster.mint(v3Mint);
+        assertEq(_recentAdds(a), 3, "recentAdds");
+
+        // The row is full: V4 and V3 adds wait, removals do not
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.AddCooldownActive.selector);
+        liq.modifyLiquidityV4(_ops(_op(cleanKey, 1e18)), vm.getBlockTimestamp());
+        vm.prank(address(a.safe));
+        vm.expectRevert(IProxyErrors.AddCooldownActive.selector);
+        lobster.mint(v3Mint);
+        _asVault(a, _ops(_op(cleanKey, -1e18)));
         _assertClean(a);
     }
 
