@@ -40,9 +40,11 @@ jobs:
           forge lint --deny warnings
         id: lint
 
+      # Sizes of the deployable contracts only: test helpers such as LobsterProxyHarness, which extends
+      # LobsterProxy and is only ever etched in tests, need not fit EIP-170. The tests compile the rest.
       - name: Run Forge build
         run: |
-          forge build --sizes --optimize
+          forge build src --sizes --optimize
         id: build
 
       # test/fork/** is excluded: those suites fork a live chain and need an RPC endpoint, so they

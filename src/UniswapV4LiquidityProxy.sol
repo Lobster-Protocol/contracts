@@ -18,7 +18,8 @@ import {TransferHelper} from "./libraries/uniswapV3/TransferHelper.sol";
 
 /// @notice One liquidity operation on a V4 position owned by the vault
 struct V4LiquidityOp {
-    /// @dev With or without a hook. A hook always gets empty hook data.
+    /// @dev With or without a hook (adding needs one that cannot charge liquidity: HOOKS in
+    /// {UniswapV4LiquidityProxy}). A hook always gets empty hook data.
     PoolKey key;
     int24 tickLower;
     int24 tickUpper;
@@ -61,25 +62,30 @@ struct V4LiquidityOp {
 ///   the call must come from the PoolManager, carry `LIQUIDITY_TAG`, and find the context
 ///   `modifyLiquidityV4` stored in transient storage.
 /// - Only this contract's own calls can use its role to modify liquidity: {check}, the role's condition
-///   on `modifyLiquidity`, allows a call only while `modifyLiquidityV4` is making one, through the
-///   modifier that operation runs through. Any other member of the role is refused, even mid-operation,
-///   unless its code runs inside that call: a guard the owners installed on the modifier or the Safe,
-///   or the pool's hook. Never make such a guard, or a hook, a member of the role.
+///   on `modifyLiquidity`, allows only the very call `modifyLiquidityV4` is making, while it makes it,
+///   through the modifier that operation runs through. Any other member of the role is refused, even
+///   mid-operation, whatever calls it. Still, never make anything else a member of the role.
 /// - Adding liquidity needs `PERMISSION_MINT` on the pool's V4 key (its PoolId) in the vault's own
-///   {PoolRegistry} entries, and the pool's current tick inside the vault's price band for that key.
-///   Removing and collecting never depend on the registry or the band: a vault can always exit, even
-///   a pool it has de-registered.
+///   {PoolRegistry} entries, the pool's current tick inside the vault's price band for that key, and no
+///   hook that can charge liquidity (HOOKS). Removing and collecting never depend on the registry, the
+///   band or the hook's flags: a vault can always exit, even a pool it has de-registered.
 ///
 /// HOOKS. A hooked pool is registered like any other: its PoolId covers its hook, so the vault's owners
 /// accept that very hook. What they accept with it:
 /// - the hook runs outside code in the middle of the operation, and may trade on any pool. So the band is
 ///   checked again for each add when it runs, and on a hooked pool once more after it. What a hook does
 ///   to its own pool's price and then undoes, inside one add, is not seen;
-/// - the hook may charge the vault on an add, and keep part of what a removal or a collect pays. Both are
-///   in the amounts the limits apply to, and nothing else caps them: give every operation on a hooked
-///   pool real limits;
-/// - THE HOOK CAN BLOCK EXITS. It may refuse a removal, or charge more of a currency than it pays out
-///   (`TooLittleReceived`), and no check here can undo that.
+/// - THE HOOK CAN BLOCK EXITS. It may refuse a removal, and no check here can undo that;
+/// - the hook sees the vault itself as the sender (the vault calls the PoolManager), the executor as
+///   `tx.origin`, and empty hook data.
+/// What the proxy refuses: a hook that can change what a liquidity operation costs or pays. Adding is
+/// refused on a pool whose hook address has v4-core's `AFTER_ADD_LIQUIDITY_RETURNS_DELTA_FLAG` or
+/// `AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA_FLAG`, registered or not (`HookChargesLiquidity`), the only way
+/// a hook can. The executor sets the limits, so they cannot cap such a hook: it could charge each add up
+/// to them, and an add and a removal of the same liquidity in one call, settled net, on any amount the
+/// executor names. On every pool the vault can add to, an operation therefore moves exactly the
+/// position's principal and fees, as on a hookless pool. Removing and collecting stay allowed, so a
+/// position on such a pool, made some other way, can still be exited, less what its hook keeps.
 /// An operation that removes or collects may name a pool the vault never registered, with any hook. That
 /// hook then runs, but the vault has no position there, so the PoolManager reverts the whole call.
 ///
@@ -109,13 +115,9 @@ abstract contract UniswapV4LiquidityProxy is
 
     /// @dev Transient context of the operation in progress: keccak256("lobster.V4LiquidityProxy.context")
     /// and the next three slots hold the vault, its Roles modifier, the role key and msg.value. Read by
-    /// the callback and by {check}; zero outside an operation. The slot after them is 1 only while
-    /// {_modifyAsVault} makes its Roles call ({check}).
+    /// the callback and by {check}; zero outside an operation. The slot after them holds the hash of the
+    /// `modifyLiquidity` calldata {_modifyAsVault} is sending, only while it makes that Roles call ({check}).
     uint256 private constant CONTEXT_SLOT = 0xc99a7bc870431655f3b19b4b23bc3dc010e0d34c076f3ad995b7245c6c505391;
-
-    /// @dev `modifyLiquidity(PoolKey,ModifyLiquidityParams,bytes)` with empty hook data: selector, five
-    /// words of key, four of params, the bytes offset and the bytes length
-    uint256 private constant MODIFY_LIQUIDITY_CALLDATA_LENGTH = 4 + 11 * 32;
 
     struct V4Roles {
         address rolesModifier;
@@ -301,39 +303,30 @@ abstract contract UniswapV4LiquidityProxy is
     {
         // Checked again, not only up front: an earlier operation's hook may have moved this pool's price
         if (op.liquidityDelta > 0) _requireAddAllowed(vault, op.key);
-        // {check} says yes only while this flag is set. Until the call returns, the only code that runs
-        // is the vault's own modifier and Safe (with any guard its owners installed), the PoolManager
-        // and the pool's hook, if it has one: no token.
-        _setModifying(true);
+        bytes memory call = abi.encodeCall(
+            IPoolManagerMinimal.modifyLiquidity,
+            (
+                op.key,
+                ModifyLiquidityParams({
+                    tickLower: op.tickLower, tickUpper: op.tickUpper, liquidityDelta: op.liquidityDelta, salt: op.salt
+                }),
+                ""
+            )
+        );
+        // {check} says yes to this exact call only, and only until it returns. Until then, the code that
+        // runs is the vault's own modifier and Safe (with any guard its owners installed), the PoolManager,
+        // and the pool's hook, if it has one, with whatever the hook calls.
+        _pinCall(keccak256(call));
         (bool success, bytes memory returnData) = IRoles(rolesModifier)
-            .execTransactionWithRoleReturnData(
-                address(POOL_MANAGER),
-                0,
-                abi.encodeCall(
-                    IPoolManagerMinimal.modifyLiquidity,
-                    (
-                        op.key,
-                        ModifyLiquidityParams({
-                            tickLower: op.tickLower,
-                            tickUpper: op.tickUpper,
-                            liquidityDelta: op.liquidityDelta,
-                            salt: op.salt
-                        }),
-                        ""
-                    )
-                ),
-                Operation.Call,
-                roleKey,
-                true
-            );
-        _setModifying(false);
+            .execTransactionWithRoleReturnData(address(POOL_MANAGER), 0, call, Operation.Call, roleKey, true);
+        _pinCall(bytes32(0));
         // `shouldRevert` makes Roles revert on failure; a modifier that reports one without reverting is
         // refused too
         require(success, RolesCallFailed());
         // Adding liquidity never moves a pool's price, but the pool's own hook may have
         if (op.liquidityDelta > 0 && address(op.key.hooks) != address(0)) _requireAddAllowed(vault, op.key);
-        // callerDelta = the position's principal + the fees it was paid out (v4-core PoolManager), less
-        // what the pool's hook took, if it has one
+        // callerDelta = the position's principal + the fees it was paid out (v4-core PoolManager). Only a
+        // hook adds are refused on can change it, on a removal or a collect ({_requireAddAllowed}).
         (BalanceDelta callerDelta, BalanceDelta feesAccrued) = abi.decode(returnData, (BalanceDelta, BalanceDelta));
         amount0 = callerDelta.amount0();
         amount1 = callerDelta.amount1();
@@ -341,9 +334,13 @@ abstract contract UniswapV4LiquidityProxy is
         _checkLimit(op.liquidityDelta, amount1, feesAccrued.amount1(), op.amount1Limit);
     }
 
-    /// @dev Reverts unless `vault` registered the pool with `PERMISSION_MINT` and its current tick is inside
-    /// the vault's band for it
+    /// @dev Reverts unless the pool's hook, if any, cannot change what a liquidity operation costs or pays,
+    /// `vault` registered the pool with `PERMISSION_MINT`, and its current tick is inside the vault's band
+    /// for it
     function _requireAddAllowed(address vault, PoolKey memory key) private view {
+        // v4-core `Hooks`: only AFTER_ADD_LIQUIDITY_RETURNS_DELTA_FLAG (1 << 1) and
+        // AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA_FLAG (1 << 0) let a hook change the caller's delta
+        require(uint160(address(key.hooks)) & 3 == 0, HookChargesLiquidity());
         bytes32 poolId = keccak256(abi.encode(key));
         (int24 minTick, int24 maxTick) = _requireAllowed(vault, poolId, PERMISSION_MINT);
         _requireInBand(_currentTick(poolId), minTick, maxTick);
@@ -455,15 +452,15 @@ abstract contract UniswapV4LiquidityProxy is
         }
     }
 
-    function _setModifying(bool modifying) private {
+    function _pinCall(bytes32 callHash) private {
         assembly ("memory-safe") {
-            tstore(add(CONTEXT_SLOT, 4), modifying)
+            tstore(add(CONTEXT_SLOT, 4), callHash)
         }
     }
 
-    function _modifying() private view returns (bool modifying) {
+    function _pinnedCall() private view returns (bytes32 callHash) {
         assembly ("memory-safe") {
-            modifying := tload(add(CONTEXT_SLOT, 4))
+            callHash := tload(add(CONTEXT_SLOT, 4))
         }
     }
 
@@ -474,19 +471,18 @@ abstract contract UniswapV4LiquidityProxy is
     /// @notice Roles custom condition for this contract's `PoolManager.modifyLiquidity` permission
     /// @dev Called by a vault's Roles modifier (msg.sender) while it authorizes the vault's
     /// `modifyLiquidity` call, i.e. in the middle of `modifyLiquidityV4`: deliberately `view` and not
-    /// behind the reentrancy lock. Decodes the whole calldata itself and never reverts, whatever the
-    /// input. Allows the call only if:
-    /// - it is this contract's own: made while `modifyLiquidityV4` runs, from {_modifyAsVault}, and
-    ///   msg.sender is the modifier that operation runs through (its transient context). The role
-    ///   exists for this contract's calls only: any other member of it, such as a helper contract or
-    ///   the executor added by mistake, is refused, removals included, even if an operation in
-    ///   progress hands it control (through a token that runs outside code). The one exception is
-    ///   code that runs inside this contract's call itself, a guard the owners installed on the
-    ///   modifier or the Safe, or the pool's hook: never make either a member of the role. Without this
-    ///   check, such a member could add the vault's liquidity at a price outside the band or during the
-    ///   add cooldown;
-    /// - it is a plain call of `modifyLiquidity` on the PoolManager, with no value and empty hook data;
-    /// - when it adds liquidity, the vault of that operation has `PERMISSION_MINT` on the pool.
+    /// behind the reentrancy lock. Never reverts, whatever the input. Allows the call only if:
+    /// - it is this contract's own: made while `modifyLiquidityV4` runs, and msg.sender is the modifier
+    ///   that operation runs through (its transient context);
+    /// - its calldata is, byte for byte, the call {_modifyAsVault} is making right now, which that
+    ///   function pinned once it had checked it (for an add: the hook, registry and band). So
+    ///   nothing else the role allows can run in the meantime: the role exists for this contract's calls
+    ///   only, and any other member of it, such as a helper contract or the executor added by mistake, is
+    ///   refused, removals included, even if an operation in progress hands it control (through a
+    ///   token's or the pool's hook's outside code). At most, such a member could repeat that very call
+    ///   while it runs. Without this check, it could add the vault's liquidity at a price outside the band
+    ///   or during the add cooldown;
+    /// - it is a plain call to the PoolManager with no value.
     function check(
         address to,
         uint256 value,
@@ -501,48 +497,14 @@ abstract contract UniswapV4LiquidityProxy is
         override
         returns (bool, bytes32)
     {
-        // Zero outside an operation. `_modifyLiquidityV4` checked, before setting it, that the modifier
-        // has the vault as both avatar and target.
-        (address vault, address rolesModifier,,) = _context();
-        if (vault == address(0) || msg.sender != rolesModifier || !_modifying()) {
-            return (false, "Not the proxy's call");
-        }
-
+        // The modifier is zero outside an operation, the pinned hash outside the proxy's own call, and no
+        // calldata hashes to zero. `_modifyLiquidityV4` checked, before setting the context, that the
+        // modifier has the vault as both avatar and target.
+        (, address rolesModifier,,) = _context();
+        if (msg.sender != rolesModifier || keccak256(data) != _pinnedCall()) return (false, "Not the proxy's call");
         if (to != address(POOL_MANAGER)) return (false, "Not the PoolManager");
         if (value != 0) return (false, "Value not allowed");
         if (operation != uint8(Operation.Call)) return (false, "Not a call");
-        if (data.length != MODIFY_LIQUIDITY_CALLDATA_LENGTH) return (false, "Malformed calldata");
-        if (bytes4(data[:4]) != IPoolManagerMinimal.modifyLiquidity.selector) return (false, "Not modifyLiquidity");
-
-        // key: currency0, currency1, fee, tickSpacing, hooks; params: tickLower, tickUpper,
-        // liquidityDelta, salt; then the hook data's offset and length
-        if (
-            !_isAddress(_calldataWord(data, 0)) || !_isAddress(_calldataWord(data, 1))
-                || _calldataWord(data, 2) >> 24 != 0 || !_isInt24(_calldataWord(data, 3))
-                || !_isAddress(_calldataWord(data, 4)) || !_isInt24(_calldataWord(data, 5))
-                || !_isInt24(_calldataWord(data, 6))
-        ) return (false, "Malformed calldata");
-        if (_calldataWord(data, 9) != 0x140 || _calldataWord(data, 10) != 0) return (false, "Hook data not empty");
-
-        // forge-lint: disable-next-line(unsafe-typecast)
-        if (int256(_calldataWord(data, 7)) > 0) {
-            // The PoolId: keccak256 of the five key words, validated above, hence canonical
-            if (!_hasPermission(vault, keccak256(data[4:164]), PERMISSION_MINT)) return (false, "Pool not allowed");
-        }
         return (true, bytes32(0));
-    }
-
-    /// @dev The `i`-th 32-byte word after the selector. The caller has checked the length.
-    function _calldataWord(bytes calldata data, uint256 i) private pure returns (uint256) {
-        return uint256(bytes32(data[4 + 32 * i:36 + 32 * i]));
-    }
-
-    function _isAddress(uint256 word) private pure returns (bool) {
-        return word >> 160 == 0;
-    }
-
-    function _isInt24(uint256 word) private pure returns (bool) {
-        // forge-lint: disable-next-line(unsafe-typecast)
-        return int256(word) == int256(int24(int256(word)));
     }
 }

@@ -25,8 +25,10 @@ import {Guards} from "./Guards.sol";
 /// often, which gives monitoring time to revoke the executor. The adds are counted against time, never
 /// per transaction or per batch: the proxy cannot tell a batch apart from adds the accomplice's trades
 /// are interleaved with, in one block or, through an executor with EIP-7702 code, in one transaction.
-/// Every add a row may hold is one more such slice per cooldown, so a vault that allows more than one
-/// should lengthen its add cooldown or narrow its bands in proportion. Turning the loss check off gives
+/// Every add a row may hold is one more such slice, and a whole row can run at once, before monitoring
+/// can react: a longer add cooldown only slows the rows after it. So keep `addsPerCooldown` as low as the
+/// vault's strategy allows, and narrow its bands in proportion when it is above one. The executor can
+/// also use up the current row ahead of a Safe transaction that lowers it. Turning the loss check off gives
 /// the churning and cycling back, inside one call, to whoever holds the executor's role, so leave it on
 /// unless the vault needs loops that may lose. Like the registry, a vault's settings are written only by the
 /// vault itself: the executor's role must never include `setLoopCheck` or `setCooldowns`, or it could

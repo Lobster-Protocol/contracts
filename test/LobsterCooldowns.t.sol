@@ -423,45 +423,87 @@ contract LobsterCooldownsTest is BatchSwapFixture {
         assertEq(_lastAdd(user), 0, "lastAdd");
     }
 
-    /// @notice Whatever the timing: no period of `addCooldown` seconds holds more adds than a row may,
-    /// an add after a whole cooldown without one always passes, and an add is refused only once a
-    /// whole row has been made
-    function testFuzz_addsPerCooldown_neverMoreThanARowPerCooldown(
-        uint8 addsPerCooldown,
-        uint32 addCooldown,
-        uint32[24] memory gaps
+    /// @notice Whatever the timing, and with the settings changed at any point, the add cooldown turned off
+    /// included: an add passes exactly when the vault's current row (adds each less than `addCooldown`
+    /// after the one before) is not full yet, and with the same settings, no period of `addCooldown`
+    /// seconds holds more adds than a row may
+    function testFuzz_addsPerCooldown_passesExactlyWhileTheRowIsNotFull(
+        uint8[2] memory addsPerCooldown,
+        uint32[2] memory addCooldown,
+        uint32[24] memory gaps,
+        uint256 changeAt
     )
         public
     {
-        addsPerCooldown = uint8(bound(addsPerCooldown, 0, 4));
-        addCooldown = uint32(bound(addCooldown, 1, 1 days));
-        uint256 rowSize = addsPerCooldown == 0 ? 1 : addsPerCooldown;
+        // The settings before the change, and after it; the first ones always have an add cooldown
+        for (uint256 k = 0; k < 2; k++) {
+            addsPerCooldown[k] = uint8(bound(addsPerCooldown[k], 0, 4));
+            addCooldown[k] = uint32(bound(addCooldown[k], k == 0 ? 1 : 0, 1 days));
+        }
+        changeAt = bound(changeAt, 0, gaps.length); // gaps.length: no change
         AddCooldownHarness settings = new AddCooldownHarness();
         vm.prank(user);
-        settings.setCooldowns(0, addCooldown, addsPerCooldown);
+        settings.setCooldowns(0, addCooldown[0], addsPerCooldown[0]);
 
         uint256[] memory passed = new uint256[](gaps.length);
         uint256 count;
+        uint256 passedBeforeTheChange;
+        // The model: how many adds the current row holds, and when the last counted one ran (0: none)
+        uint256 row;
+        uint256 last;
         uint256 t = vm.getBlockTimestamp();
         for (uint256 i = 0; i < gaps.length; i++) {
+            if (i == changeAt) {
+                vm.prank(user);
+                settings.setCooldowns(0, addCooldown[1], addsPerCooldown[1]);
+                passedBeforeTheChange = count;
+            }
+            uint256 k = i < changeAt ? 0 : 1;
             // Two gaps in three shorter than the cooldown, so that rows fill up
-            t += bound(gaps[i], 0, uint256(addCooldown) * 3 / 2);
+            t += bound(gaps[i], 0, uint256(addCooldown[k] == 0 ? 1 hours : addCooldown[k]) * 3 / 2);
             vm.warp(t);
-            bool afterAPause = count == 0 || t >= passed[count - 1] + addCooldown;
+
+            // Without an add cooldown, every add passes and nothing is counted
+            bool counted = addCooldown[k] != 0;
+            if (counted && (last == 0 || t >= last + addCooldown[k])) row = 0;
+            bool rowFull = counted && row >= (addsPerCooldown[k] == 0 ? 1 : addsPerCooldown[k]);
+
             vm.prank(user);
             try settings.useAddCooldown() {
+                assertFalse(rowFull, "passed with the row full");
+                if (counted) (row, last) = (row + 1, t);
                 passed[count++] = t;
             } catch (bytes memory reason) {
                 assertEq(bytes4(reason), IProxyErrors.AddCooldownActive.selector, "unexpected revert");
-                assertFalse(afterAPause, "refused after a whole cooldown without an add");
-                assertGe(count, rowSize, "refused before a whole row");
+                assertTrue(rowFull, "refused with the row not full");
             }
+            (,,, uint32 lastAdd,, uint8 recentAdds) = settings.cooldownsOf(user);
+            assertEq(recentAdds, row, "recentAdds");
+            assertEq(lastAdd, last, "lastAdd");
         }
+        if (changeAt == gaps.length) passedBeforeTheChange = count;
 
-        // The busiest period of addCooldown seconds starts at an add
-        for (uint256 i = 0; i < count; i++) {
+        _assertNoPeriodHoldsMore(passed, 0, passedBeforeTheChange, addCooldown[0], addsPerCooldown[0]);
+        _assertNoPeriodHoldsMore(passed, passedBeforeTheChange, count, addCooldown[1], addsPerCooldown[1]);
+    }
+
+    /// @dev No `addCooldown` seconds in `passed[from:to]` hold more adds than a row of `addsPerCooldown`
+    /// (0: one) may; with no add cooldown, nothing to check. The busiest period starts at an add.
+    function _assertNoPeriodHoldsMore(
+        uint256[] memory passed,
+        uint256 from,
+        uint256 to,
+        uint32 addCooldown,
+        uint8 addsPerCooldown
+    )
+        internal
+        pure
+    {
+        if (addCooldown == 0) return;
+        uint256 rowSize = addsPerCooldown == 0 ? 1 : addsPerCooldown;
+        for (uint256 i = from; i < to; i++) {
             uint256 inPeriod = 0;
-            for (uint256 j = i; j < count && passed[j] < passed[i] + addCooldown; j++) {
+            for (uint256 j = i; j < to && passed[j] < passed[i] + addCooldown; j++) {
                 inPeriod++;
             }
             assertLe(inPeriod, rowSize, "more adds in one cooldown than a row may hold");

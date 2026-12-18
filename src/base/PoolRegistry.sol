@@ -172,10 +172,6 @@ abstract contract PoolRegistry is Guards {
         require(minTick < maxTick, PriceBandNotSet());
     }
 
-    function _hasPermission(address vault, bytes32 key, uint8 permission) internal view returns (bool) {
-        return _entries[vault][key].permissions & permission != 0;
-    }
-
     /// @dev Reverts unless `tick` is inside the band
     function _requireInBand(int24 tick, int24 minTick, int24 maxTick) internal pure {
         require(tick >= minTick && tick <= maxTick, PriceOutOfBand());

@@ -23,12 +23,13 @@ contract LobsterProxyHarness is LobsterProxy {
     constructor(address _uniV3Factory, address _poolManager) LobsterProxy(_uniV3Factory, _poolManager) {}
 
     /// @notice As if `modifyLiquidityV4` were running for `vault`, through `rolesModifier` (with
-    /// `modifying`, as if it were making its own `modifyLiquidity` call right now), `sender` calls
-    /// `target` with `data`. Returns what that call returned, without reverting.
+    /// `pinnedCall` nonzero, as if it were making its own `modifyLiquidity` call, the calldata of which
+    /// hashes to `pinnedCall`, right now), `sender` calls `target` with `data`. Returns what that call
+    /// returned, without reverting.
     function callInContext(
         address vault,
         address rolesModifier,
-        bool modifying,
+        bytes32 pinnedCall,
         address sender,
         address target,
         bytes calldata data
@@ -36,17 +37,17 @@ contract LobsterProxyHarness is LobsterProxy {
         external
         returns (bool ok, bytes memory ret)
     {
-        _writeContext(vault, rolesModifier, modifying);
+        _writeContext(vault, rolesModifier, pinnedCall);
         VM.prank(sender);
         (ok, ret) = target.call(data);
-        _writeContext(address(0), address(0), false);
+        _writeContext(address(0), address(0), bytes32(0));
     }
 
-    function _writeContext(address vault, address rolesModifier, bool modifying) private {
+    function _writeContext(address vault, address rolesModifier, bytes32 pinnedCall) private {
         assembly ("memory-safe") {
             tstore(V4_CONTEXT_SLOT, vault)
             tstore(add(V4_CONTEXT_SLOT, 1), rolesModifier)
-            tstore(add(V4_CONTEXT_SLOT, 4), modifying)
+            tstore(add(V4_CONTEXT_SLOT, 4), pinnedCall)
         }
     }
 }

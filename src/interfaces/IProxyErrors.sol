@@ -88,4 +88,8 @@ interface IProxyErrors {
     error NoLiquidityOperation();
     /// @notice The vault's Roles modifier reported a failed call without reverting
     error RolesCallFailed();
+    /// @notice Adding liquidity to a V4 pool whose hook may change what a liquidity operation costs or
+    /// pays: its address has v4-core's `AFTER_ADD_LIQUIDITY_RETURNS_DELTA_FLAG` or
+    /// `AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA_FLAG`
+    error HookChargesLiquidity();
 }

@@ -77,6 +77,8 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 ///   cannot touch what the call parked, nor re-enter the proxy. The caller's band caps what its own leg
 ///   can cost, and the bands of later legs cap theirs, each at the band's worst price: only a real bound
 ///   does better. Within a fee of its band's edge, a hooked leg may be refused where a hookless one passes.
+///   The hook sees every vault's swap as this contract's (the PoolManager's `sender`), with empty hook
+///   data: see {LobsterProxy} for the hooks to register.
 abstract contract UniswapSwapProxy is
     UniswapV3ProxyBase,
     PoolManagerBase,
