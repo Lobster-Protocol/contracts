@@ -15,7 +15,33 @@ contract AddCooldownHarness is VaultSettings {
     }
 }
 
-/// @notice The per-vault cooldowns ({VaultSettings}): one between `swap` calls, one between liquidity adds.
+/// @dev {VaultSettings} alone, making `calls` (1 to 4) calls under the global cooldown in one transaction.
+/// Unrolled: a loop around the check is what the linter forbids.
+contract GlobalCooldownHarness is VaultSettings {
+    function useInOneTransaction(uint256 calls) external {
+        _useGlobalCooldown(msg.sender);
+        if (calls > 1) _useGlobalCooldown(msg.sender);
+        if (calls > 2) _useGlobalCooldown(msg.sender);
+        if (calls > 3) _useGlobalCooldown(msg.sender);
+    }
+}
+
+/// @notice A vault that makes several calls in one transaction, as a Safe batch does
+contract MulticallVault {
+    function run(address[] calldata targets, bytes[] calldata calls) external {
+        for (uint256 i = 0; i < targets.length; i++) {
+            (bool ok, bytes memory ret) = targets[i].call(calls[i]);
+            if (!ok) {
+                assembly ("memory-safe") {
+                    revert(add(ret, 0x20), mload(ret))
+                }
+            }
+        }
+    }
+}
+
+/// @notice The per-vault cooldowns ({VaultSettings}): one between `swap` calls, one between liquidity adds,
+/// and a global one, in blocks, between transactions.
 /// They are independent, so a rebalance (swap, burn, collect, mint) runs back to back; removing and
 /// collecting never wait; a `swap` call that loops neither waits nor starts the swap cooldown, because
 /// it must lose nothing, unless the vault turned the loss check off. A vault may allow a row of several
@@ -52,8 +78,25 @@ contract LobsterCooldownsTest is BatchSwapFixture {
     }
 
     function _setCooldowns(address vault, uint32 swapCooldown, uint32 addCooldown, uint8 addsPerCooldown) internal {
+        _setCooldowns(vault, swapCooldown, addCooldown, addsPerCooldown, 0);
+    }
+
+    function _setCooldowns(
+        address vault,
+        uint32 swapCooldown,
+        uint32 addCooldown,
+        uint8 addsPerCooldown,
+        uint32 globalCooldown
+    )
+        internal
+    {
         vm.prank(vault);
-        proxy.setCooldowns(swapCooldown, addCooldown, addsPerCooldown);
+        proxy.setCooldowns(swapCooldown, addCooldown, addsPerCooldown, globalCooldown);
+    }
+
+    /// @dev Only the global cooldown, of `blocks`
+    function _setGlobalCooldown(address vault, uint32 blocks) internal {
+        _setCooldowns(vault, 0, 0, 0, blocks);
     }
 
     function _swap(address vault) internal {
@@ -107,15 +150,19 @@ contract LobsterCooldownsTest is BatchSwapFixture {
     }
 
     function _lastSwap(address vault) internal view returns (uint32 lastSwap) {
-        (,, lastSwap,,,) = proxy.cooldownsOf(vault);
+        (,, lastSwap,,,,,) = proxy.cooldownsOf(vault);
     }
 
     function _lastAdd(address vault) internal view returns (uint32 lastAdd) {
-        (,,, lastAdd,,) = proxy.cooldownsOf(vault);
+        (,,, lastAdd,,,,) = proxy.cooldownsOf(vault);
     }
 
     function _recentAdds(address vault) internal view returns (uint8 recentAdds) {
-        (,,,,, recentAdds) = proxy.cooldownsOf(vault);
+        (,,,,, recentAdds,,) = proxy.cooldownsOf(vault);
+    }
+
+    function _lastTxBlock(address vault) internal view returns (uint40 lastTxBlock) {
+        (,,,,,,, lastTxBlock) = proxy.cooldownsOf(vault);
     }
 
     /// @dev Someone else buys token1 on the V4 pool, so token1 is dearer there than on V3: an arbitrage
@@ -134,8 +181,8 @@ contract LobsterCooldownsTest is BatchSwapFixture {
     /// @notice A vault sets its own cooldowns, and only its own
     function test_setCooldowns_storesTheCallersOnly() public {
         vm.expectEmit(true, false, false, true, address(proxy));
-        emit VaultSettings.CooldownsSet(user, 1200, 600, 3);
-        _setCooldowns(user, 1200, 600, 3);
+        emit VaultSettings.CooldownsSet(user, 1200, 600, 3, 5);
+        _setCooldowns(user, 1200, 600, 3, 5);
 
         (
             uint32 swapCooldown,
@@ -143,7 +190,9 @@ contract LobsterCooldownsTest is BatchSwapFixture {
             uint32 lastSwap,
             uint32 lastAdd,
             uint8 addsPerCooldown,
-            uint8 recentAdds
+            uint8 recentAdds,
+            uint32 globalCooldown,
+            uint40 lastTxBlock
         ) = proxy.cooldownsOf(user);
         assertEq(swapCooldown, 1200, "swap cooldown");
         assertEq(addCooldown, 600, "add cooldown");
@@ -151,10 +200,13 @@ contract LobsterCooldownsTest is BatchSwapFixture {
         assertEq(lastAdd, 0, "lastAdd");
         assertEq(addsPerCooldown, 3, "adds per cooldown");
         assertEq(recentAdds, 0, "recentAdds");
-        (swapCooldown, addCooldown,,, addsPerCooldown,) = proxy.cooldownsOf(other);
+        assertEq(globalCooldown, 5, "global cooldown");
+        assertEq(lastTxBlock, 0, "lastTxBlock");
+        (swapCooldown, addCooldown,,, addsPerCooldown,, globalCooldown,) = proxy.cooldownsOf(other);
         assertEq(swapCooldown, 0, "another vault's swap cooldown changed");
         assertEq(addCooldown, 0, "another vault's add cooldown changed");
         assertEq(addsPerCooldown, 0, "another vault's adds per cooldown changed");
+        assertEq(globalCooldown, 0, "another vault's global cooldown changed");
     }
 
     /// @notice No cooldown by default: swaps and mints run back to back, and nothing is recorded
@@ -165,6 +217,7 @@ contract LobsterCooldownsTest is BatchSwapFixture {
         _mint();
         assertEq(_lastSwap(user), 0, "a swap was recorded without a cooldown");
         assertEq(_lastAdd(user), 0, "an add was recorded without a cooldown");
+        assertEq(_lastTxBlock(user), 0, "a transaction was recorded without a cooldown");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -443,7 +496,7 @@ contract LobsterCooldownsTest is BatchSwapFixture {
         changeAt = bound(changeAt, 0, gaps.length); // gaps.length: no change
         AddCooldownHarness settings = new AddCooldownHarness();
         vm.prank(user);
-        settings.setCooldowns(0, addCooldown[0], addsPerCooldown[0]);
+        settings.setCooldowns(0, addCooldown[0], addsPerCooldown[0], 0);
 
         uint256[] memory passed = new uint256[](gaps.length);
         uint256 count;
@@ -455,7 +508,7 @@ contract LobsterCooldownsTest is BatchSwapFixture {
         for (uint256 i = 0; i < gaps.length; i++) {
             if (i == changeAt) {
                 vm.prank(user);
-                settings.setCooldowns(0, addCooldown[1], addsPerCooldown[1]);
+                settings.setCooldowns(0, addCooldown[1], addsPerCooldown[1], 0);
                 passedBeforeTheChange = count;
             }
             uint256 k = i < changeAt ? 0 : 1;
@@ -477,7 +530,7 @@ contract LobsterCooldownsTest is BatchSwapFixture {
                 assertEq(bytes4(reason), IProxyErrors.AddCooldownActive.selector, "unexpected revert");
                 assertTrue(rowFull, "refused with the row not full");
             }
-            (,,, uint32 lastAdd,, uint8 recentAdds) = settings.cooldownsOf(user);
+            (,,, uint32 lastAdd,, uint8 recentAdds,,) = settings.cooldownsOf(user);
             assertEq(recentAdds, row, "recentAdds");
             assertEq(lastAdd, last, "lastAdd");
         }
@@ -507,6 +560,157 @@ contract LobsterCooldownsTest is BatchSwapFixture {
                 inPeriod++;
             }
             assertLe(inPeriod, rowSize, "more adds in one cooldown than a row may hold");
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Global cooldown: one transaction per so many blocks, whatever it does
+    // ---------------------------------------------------------------------------------------------
+
+    uint32 constant GLOBAL_COOLDOWN = 5;
+
+    /// @dev The user's next swap and mint are both refused by the global cooldown
+    function _expectGlobalWait() internal {
+        bytes memory data =
+            SwapCalldata.encode(vm.getBlockTimestamp(), _batch(_v3In(address(token0), address(token1), 1e18, 0)));
+        vm.prank(user);
+        vm.expectRevert(IProxyErrors.GlobalCooldownActive.selector);
+        proxy.swap(data);
+        MintParams memory params = _mintParams();
+        vm.prank(user);
+        vm.expectRevert(IProxyErrors.GlobalCooldownActive.selector);
+        proxy.mint(params);
+    }
+
+    /// @notice After a transaction, the vault's next one waits exactly the global cooldown, whatever either
+    /// does: a swap holds back a mint, and a mint a swap
+    function test_globalCooldown_nextTransactionWaits() public {
+        _setGlobalCooldown(user, GLOBAL_COOLDOWN);
+        uint256 b0 = vm.getBlockNumber();
+        _swap(user);
+        assertEq(_lastTxBlock(user), b0, "lastTxBlock");
+        _expectGlobalWait(); // the same block
+        vm.roll(b0 + GLOBAL_COOLDOWN - 1);
+        _expectGlobalWait();
+
+        vm.roll(b0 + GLOBAL_COOLDOWN);
+        _mint();
+        assertEq(_lastTxBlock(user), b0 + GLOBAL_COOLDOWN, "lastTxBlock");
+        _expectGlobalWait();
+        vm.roll(b0 + 2 * GLOBAL_COOLDOWN);
+        _swap(user);
+    }
+
+    /// @notice One transaction counts once, however many calls it makes: a whole batch runs, and the next
+    /// transaction waits
+    function test_globalCooldown_oneTransactionCountsOnce() public {
+        MulticallVault vault = new MulticallVault();
+        token0.mint(address(vault), 1000e18);
+        token1.mint(address(vault), 1000e18);
+        vm.startPrank(address(vault));
+        token0.approve(address(proxy), type(uint256).max);
+        token1.approve(address(proxy), type(uint256).max);
+        vm.stopPrank();
+        _allow(address(vault), proxy.v3Key(address(v3Pool)), MINT | SWAP);
+        _setGlobalCooldown(address(vault), GLOBAL_COOLDOWN);
+
+        bytes memory swapCall = abi.encodeCall(
+            proxy.swap,
+            (SwapCalldata.encode(vm.getBlockTimestamp(), _batch(_v3In(address(token0), address(token1), 1e18, 0))))
+        );
+        MintParams memory params = _mintParams();
+        params.recipient = address(vault);
+        address[] memory targets = new address[](3);
+        (targets[0], targets[1], targets[2]) = (address(proxy), address(proxy), address(proxy));
+        bytes[] memory calls = new bytes[](3);
+        (calls[0], calls[1], calls[2]) = (swapCall, abi.encodeCall(proxy.mint, (params)), swapCall);
+
+        uint256 b0 = vm.getBlockNumber();
+        vault.run(targets, calls);
+        assertEq(_lastTxBlock(address(vault)), b0, "lastTxBlock");
+
+        vm.expectRevert(IProxyErrors.GlobalCooldownActive.selector);
+        vault.run(targets, calls);
+        vm.roll(b0 + GLOBAL_COOLDOWN);
+        vault.run(targets, calls);
+    }
+
+    /// @notice A call that loops counts too, although it skips the swap cooldown; another vault is not held back
+    function test_globalCooldown_countsLoops_perVault() public {
+        _setCooldowns(user, SWAP_COOLDOWN, 0, 0, GLOBAL_COOLDOWN);
+        _skewV4();
+        SwapCalldata.Leg[] memory arbitrage =
+            _batch(_parkedV3(address(token0), address(token1), 1e18), _heldV4(cleanKey, false));
+        _swapAs(user, arbitrage);
+        bytes memory data = SwapCalldata.encode(vm.getBlockTimestamp(), arbitrage);
+        vm.prank(user);
+        vm.expectRevert(IProxyErrors.GlobalCooldownActive.selector);
+        proxy.swap(data);
+
+        _setGlobalCooldown(other, GLOBAL_COOLDOWN);
+        _swap(other);
+    }
+
+    /// @notice A transaction that reverts counts nothing
+    function test_globalCooldown_aFailedTransactionCountsNothing() public {
+        _setGlobalCooldown(user, GLOBAL_COOLDOWN);
+        bytes memory data =
+            SwapCalldata.encode(vm.getBlockTimestamp(), _batch(_v3In(address(token0), address(token1), 1e18, 2e18)));
+        vm.prank(user);
+        vm.expectRevert(IProxyErrors.TooLittleReceived.selector);
+        proxy.swap(data);
+        assertEq(_lastTxBlock(user), 0, "lastTxBlock");
+        _swap(user);
+    }
+
+    /// @notice Setting it to 0 lifts it at once and records nothing; raising it applies from the last
+    /// recorded transaction
+    function test_globalCooldown_changesApplyFromTheLastTransaction() public {
+        _setGlobalCooldown(user, GLOBAL_COOLDOWN);
+        uint256 b0 = vm.getBlockNumber();
+        _swap(user);
+        _setGlobalCooldown(user, 0);
+        _swap(user);
+        _mint();
+        assertEq(_lastTxBlock(user), b0, "a transaction was recorded without a cooldown");
+
+        _setGlobalCooldown(user, 2 * GLOBAL_COOLDOWN);
+        vm.roll(b0 + GLOBAL_COOLDOWN);
+        _expectGlobalWait();
+        vm.roll(b0 + 2 * GLOBAL_COOLDOWN);
+        _swap(user);
+    }
+
+    /// @notice Whatever the gaps between transactions, and however many calls each makes: a transaction
+    /// passes exactly when the cooldown has run out since the last one that passed, all its calls with it
+    function testFuzz_globalCooldown_oneTransactionPerCooldown(
+        uint32 globalCooldown,
+        uint8[16] memory gaps,
+        uint8[16] memory calls
+    )
+        public
+    {
+        globalCooldown = uint32(bound(globalCooldown, 1, 20));
+        GlobalCooldownHarness settings = new GlobalCooldownHarness();
+        vm.prank(user);
+        settings.setCooldowns(0, 0, 0, globalCooldown);
+
+        uint256 last; // the model: the block of the last transaction that passed, 0 for none
+        uint256 b = vm.getBlockNumber();
+        for (uint256 i = 0; i < gaps.length; i++) {
+            b += bound(gaps[i], 0, uint256(globalCooldown) * 2);
+            vm.roll(b);
+            bool due = last == 0 || b >= last + globalCooldown;
+            vm.prank(user);
+            try settings.useInOneTransaction(bound(calls[i], 1, 4)) {
+                assertTrue(due, "passed before the cooldown ran out");
+                last = b;
+            } catch (bytes memory reason) {
+                assertEq(bytes4(reason), IProxyErrors.GlobalCooldownActive.selector, "unexpected revert");
+                assertFalse(due, "refused after the cooldown ran out");
+            }
+            (,,,,,,, uint40 lastTxBlock) = settings.cooldownsOf(user);
+            assertEq(lastTxBlock, last, "lastTxBlock");
         }
     }
 

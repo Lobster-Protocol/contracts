@@ -1849,21 +1849,41 @@ contract LobsterV4LiquidityTest is BatchSwapFixture {
     // Add cooldown ({VaultSettings})
     // ---------------------------------------------------------------------------
 
+    /// @notice Every V4 call counts against the global cooldown, collects and removals included, and a call
+    /// counts once, whatever it does
+    function test_globalCooldown_v4CallsCount_exitsIncluded() public {
+        vm.prank(address(a.safe));
+        liq.setCooldowns(0, 0, 0, 3);
+        uint256 b0 = vm.getBlockNumber();
+        _asVault(a, _ops(_op(cleanKey, 10e18)));
+        V4LiquidityOp[2] memory exits = [_op(cleanKey, 0), _op(cleanKey, -10e18)];
+        for (uint256 i = 0; i < exits.length; i++) {
+            vm.expectRevert(IProxyErrors.GlobalCooldownActive.selector);
+            _asVault(a, _ops(exits[i]));
+        }
+        vm.roll(b0 + 3);
+        _asVault(a, _ops(exits[0], exits[1]));
+        assertEq(_liquidity(address(a.safe), cleanKey), 0, "not exited");
+        vm.expectRevert(IProxyErrors.GlobalCooldownActive.selector);
+        _asVault(a, _ops(_op(cleanKey, 1e18)));
+        _assertClean(a);
+    }
+
     function _setCooldowns(Vault memory v, uint32 swapCooldown, uint32 addCooldown) internal {
         _setCooldowns(v, swapCooldown, addCooldown, 0);
     }
 
     function _setCooldowns(Vault memory v, uint32 swapCooldown, uint32 addCooldown, uint8 addsPerCooldown) internal {
         vm.prank(address(v.safe));
-        liq.setCooldowns(swapCooldown, addCooldown, addsPerCooldown);
+        liq.setCooldowns(swapCooldown, addCooldown, addsPerCooldown, 0);
     }
 
     function _lastAdd(Vault memory v) internal view returns (uint32 lastAdd) {
-        (,,, lastAdd,,) = liq.cooldownsOf(address(v.safe));
+        (,,, lastAdd,,,,) = liq.cooldownsOf(address(v.safe));
     }
 
     function _recentAdds(Vault memory v) internal view returns (uint8 recentAdds) {
-        (,,,,, recentAdds) = liq.cooldownsOf(address(v.safe));
+        (,,,,, recentAdds,,) = liq.cooldownsOf(address(v.safe));
     }
 
     /// @notice A call that adds liquidity, to any number of ranges, starts the add cooldown once. Until

@@ -162,6 +162,7 @@ abstract contract UniswapSwapProxy is
         (Plan memory plan, bool anyV4) = _prepare(data);
         // Applies the vault's settings: a call that loops must pass {_requireNoLossOnLoop} unless the vault
         // turned the check off, and only a call that does not have to counts against its swap cooldown
+        _useGlobalCooldown(msg.sender);
         plan.checkLoss = _admitSwap(msg.sender, plan.checkLoss);
         if (anyV4) {
             // The callback returns the amounts as raw words ({_swapCallback}): reinterpret them in place
