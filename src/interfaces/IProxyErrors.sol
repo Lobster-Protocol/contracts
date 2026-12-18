@@ -76,6 +76,9 @@ interface IProxyErrors {
     /// @notice Adding liquidity once the caller has made all the adds in a row its add cooldown allows
     /// (`addsPerCooldown`, one by default), before that cooldown has run out since the last
     error AddCooldownActive();
+    /// @notice The first call of a transaction (`swap`, `mint`, `modifyLiquidityV4` or a recording variant)
+    /// before the caller's global cooldown, in blocks, has run out since its last transaction
+    error GlobalCooldownActive();
 
     // --- V4 liquidity
     /// @notice The caller has not configured its Roles modifier with `setV4Roles`

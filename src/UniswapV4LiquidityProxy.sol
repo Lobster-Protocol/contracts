@@ -205,6 +205,9 @@ abstract contract UniswapV4LiquidityProxy is
         require(roles.rolesModifier != address(0), V4RolesNotSet());
         _requireRolesOf(roles.rolesModifier, msg.sender);
 
+        // Every call counts against the global cooldown, removals and collects included ({VaultSettings})
+        _useGlobalCooldown(msg.sender);
+
         // Refuses a bad add before anything runs. Each add is checked again when it runs ({_modifyAsVault}).
         bool adds = false;
         for (uint256 i = 0; i < ops.length; i++) {

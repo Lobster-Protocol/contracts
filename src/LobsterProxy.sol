@@ -62,8 +62,8 @@ import {PoolManagerBase} from "./base/PoolManagerBase.sol";
 ///
 /// HOW A VAULT USES IT.
 /// - The vault's owners register its pools with `setPools`, set their price bands with
-///   `setPriceBand`, and the vault's cooldowns and loss check on loops with `setCooldowns` and
-///   `setLoopCheck` ({VaultSettings}). For V4 liquidity they also configure its Roles modifier and this
+///   `setPriceBand`, and the vault's cooldowns (between swaps, between adds, and a global one between
+///   transactions) and loss check on loops with `setCooldowns` and `setLoopCheck` ({VaultSettings}). For V4 liquidity they also configure its Roles modifier and this
 ///   contract's role on it with `setV4Roles`, from the Safe itself.
 /// - The executor operates the vault through Zodiac Roles. Roles must allow the executor ONLY `swap`,
 ///   `mint`, `modifyLiquidityV4` and their recording variants `mintWithRecording` and
