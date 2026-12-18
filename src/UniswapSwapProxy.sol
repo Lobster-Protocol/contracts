@@ -8,6 +8,8 @@ import {PoolRegistry} from "./base/PoolRegistry.sol";
 import {VaultSettings} from "./base/VaultSettings.sol";
 import {SwapFlags} from "./libraries/SwapFlags.sol";
 import {PoolAddress} from "./libraries/uniswapV3/PoolAddress.sol";
+import {TickMath} from "./libraries/uniswapV3/TickMath.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @title Uniswap V3 and V4 swaps, single or chained, in one packed call
 /// @notice `swap(data)` runs the legs encoded in `data` ({SwapFlags}) in order, on V3 pools and V4 pools
@@ -17,9 +19,10 @@ import {PoolAddress} from "./libraries/uniswapV3/PoolAddress.sol";
 /// leg. Each leg's pool must be registered for the caller with `PERMISSION_SWAP` and
 /// a price band set ({PoolRegistry}), checked for every leg before anything runs; and the pool's tick
 /// must be inside that band both before and after the leg runs. A swap moves the price one way only,
-/// so a price inside the band at both ends means the whole leg executed inside it. A call that loops (a
-/// leg's output is a token an earlier leg spent) must also leave the caller with at least as much of
-/// every token as it paid in ({_requireNoLossOnLoop}): an arbitrage passes, while churning a pool's fee or
+/// so a price inside the band at both ends means the whole leg executed inside it. On a hooked V4 pool that
+/// does not hold, so what the leg paid and received must also make a price inside the band
+/// ({_requirePricePaidInBand}). A call that loops (a leg's output is a token an earlier leg spent) must also
+/// leave the caller with at least as much of every token as it paid in ({_requireNoLossOnLoop}): an arbitrage passes, while churning a pool's fee or
 /// buying high in one pool to sell low in another, inside one call, reverts. The check is on by default;
 /// a vault can turn it off for itself ({VaultSettings}).
 /// @dev ONE UNLOCK. When a call has a V4 leg, the whole call, V3 legs included, runs inside a single
@@ -68,7 +71,14 @@ import {PoolAddress} from "./libraries/uniswapV3/PoolAddress.sol";
 ///   its end, and so against the call's later legs: each leg's bound and band are what limit that, so
 ///   register only tokens whose transfers run no outside code, and give every leg a real bound. For the
 ///   same reason, a token whose own transfer opens a PoolManager unlock cannot be traded in such a call
-///   (only in a V3-only one).
+///   (only in a V3-only one);
+/// - a V4 pool's hook is outside code too, run in the middle of its leg. It can refuse the swap, set its
+///   fee, take part of the input or output, and trade on any pool, the call's later ones included. It
+///   cannot touch what the call parked, nor re-enter the proxy. The caller's band caps what its own leg
+///   can cost, and the bands of later legs cap theirs, each at the band's worst price: only a real bound
+///   does better. Within a fee of its band's edge, a hooked leg may be refused where a hookless one passes.
+///   The hook sees every vault's swap as this contract's (the PoolManager's `sender`), with empty hook
+///   data: see {LobsterProxy} for the hooks to register.
 abstract contract UniswapSwapProxy is
     UniswapV3ProxyBase,
     PoolManagerBase,
@@ -113,6 +123,8 @@ abstract contract UniswapSwapProxy is
         address tokenOut;
         uint24 fee;
         int24 tickSpacing;
+        /// @dev V4 only; address(0) for a hookless pool
+        address hooks;
         /// @dev amountIn, resolved for HELD (with SHARE, from the share); amountOut with EXACT_OUT
         uint256 amount;
         /// @dev amountOutMinimum; amountInMaximum with EXACT_OUT
@@ -259,7 +271,6 @@ abstract contract UniswapSwapProxy is
         while (pos < length) {
             require(legs < 255, MalformedSwap());
             uint256 word;
-            uint256 start = pos;
             (word, pos) = _prepareLeg(data, pos, length, tokenCount, words, legs);
             (spent, loops) = _noteLoop(data, word, spent, loops);
             uint256 flags = word >> 248;
@@ -267,11 +278,6 @@ abstract contract UniswapSwapProxy is
             if (flags & (SwapFlags.HELD | SwapFlags.PARK) != 0) {
                 if (parkedByV3.length == 0) parkedByV3 = new uint256[](tokenCount);
                 if (flags & SwapFlags.HELD != 0) {
-                    // A share of 0 is refused here, not when the leg runs. It sits in the amount field, after
-                    // the 6-byte head and, on V4, the tick spacing, and {_prepareLeg} checked that it fits.
-                    if (flags & SwapFlags.SHARE != 0) {
-                        require(_wordAt(data, start + (flags & SwapFlags.V4 != 0 ? 9 : 6)) >> 128 != 0, MalformedSwap());
-                    }
                     uint256 inIndex = (word >> 240) & 0xff;
                     if (flags & SwapFlags.V4 != 0) {
                         // A V4 leg spends what these V3 legs parked of tokenIn: they pay the PoolManager
@@ -321,6 +327,12 @@ abstract contract UniswapSwapProxy is
             next = pos + _legSize(flags);
             require(next <= length, MalformedSwap());
             if (flags & SwapFlags.PRICE_LIMIT != 0) require(_wordAt(data, next - 20) >> 96 != 0, MalformedSwap());
+            // A share of 0 is refused here, not when the leg runs. It sits in the amount field, before the
+            // bound and the price limit.
+            if (flags & SwapFlags.SHARE != 0) {
+                uint256 at = next - (flags & SwapFlags.PRICE_LIMIT != 0 ? 52 : 32);
+                require(_wordAt(data, at) >> 128 != 0, MalformedSwap());
+            }
         }
         uint256 inIndex = (word >> 240) & 0xff;
         uint256 outIndex = (word >> 232) & 0xff;
@@ -332,7 +344,7 @@ abstract contract UniswapSwapProxy is
 
         bytes32 key;
         if (flags & SwapFlags.V4 != 0) {
-            key = _v4PoolId(token0, token1, word);
+            key = _v4PoolId(token0, token1, word, _hooksAt(data, pos, flags));
         } else {
             require(token0 != address(0), MalformedSwap());
             key = bytes32(uint256(uint160(_v3PoolAddress(token0, token1, word))));
@@ -375,6 +387,7 @@ abstract contract UniswapSwapProxy is
     function _legSize(uint256 flags) private pure returns (uint256 size) {
         size = 22; // flags, tokenIn, tokenOut, fee, bound
         if (flags & SwapFlags.V4 != 0) size += 3;
+        if (flags & SwapFlags.HOOKS != 0) size += 20;
         if (flags & (SwapFlags.HELD | SwapFlags.SHARE) != SwapFlags.HELD) size += 16; // amount, or share
         if (flags & SwapFlags.PRICE_LIMIT != 0) size += 20;
     }
@@ -382,6 +395,15 @@ abstract contract UniswapSwapProxy is
     function _wordAt(bytes calldata data, uint256 pos) private pure returns (uint256 word) {
         assembly ("memory-safe") {
             word := calldataload(add(data.offset, pos))
+        }
+    }
+
+    /// @dev The hook of the V4 leg at `pos`, after its 9 bytes of flags, tokens, fee and tick spacing;
+    /// address(0) without HOOKS
+    function _hooksAt(bytes calldata data, uint256 pos, uint256 flags) private pure returns (address hooks) {
+        assembly ("memory-safe") {
+            // HOOKS is bit 6 of the flags
+            hooks := mul(and(shr(6, flags), 1), shr(96, calldataload(add(data.offset, add(pos, 9)))))
         }
     }
 
@@ -401,10 +423,10 @@ abstract contract UniswapSwapProxy is
         }
     }
 
-    /// @dev A V3 leg's plan key: the pool address
-    function _asAddress(uint256 word) private pure returns (address pool) {
+    /// @dev The address in the low 160 bits of `word`: a V3 leg's plan key is its pool
+    function _asAddress(uint256 word) private pure returns (address account) {
         assembly ("memory-safe") {
-            pool := and(word, 0xffffffffffffffffffffffffffffffffffffffff)
+            account := and(word, 0xffffffffffffffffffffffffffffffffffffffff)
         }
     }
 
@@ -532,6 +554,8 @@ abstract contract UniswapSwapProxy is
         if (flags & SwapFlags.V4 != 0) {
             leg.tickSpacing = tickSpacing;
             pos += 3;
+            leg.hooks = _hooksAt(data, pos - 9, flags); // always written: `leg` is reused
+            if (flags & SwapFlags.HOOKS != 0) pos += 20;
         }
         if (flags & SwapFlags.HELD != 0) {
             uint256 amountIn = ledger.credit[inIndex] + ledger.held[inIndex];
@@ -613,6 +637,7 @@ abstract contract UniswapSwapProxy is
         (paid, received) = _v4Swap(leg);
         _requireInBandWord(_tickAt(stateSlot), band);
         _checkBounds(leg, paid, received);
+        if (leg.hooks != address(0)) _requirePricePaidInBand(leg.tokenIn < leg.tokenOut, paid, received, band);
 
         // Pay the input. A HELD leg spends parked credit first, which needs no transfer at all, then what
         // is parked in the proxy. Every other leg is paid by the caller, native ETH from msg.value.
@@ -640,6 +665,25 @@ abstract contract UniswapSwapProxy is
             require(paid <= leg.amount, TooMuchRequested());
             require(received >= leg.bound, TooLittleReceived());
         }
+    }
+
+    /// @dev HOOKED POOLS ONLY. On a hookless pool, a tick inside the band before and after the leg bounds the
+    /// price of the whole leg, up to the pool's fixed fee. A hook breaks that without moving the tick: it can
+    /// set the fee of each swap, take part of the input or of the output, or replace the pool's price with
+    /// its own. So what the leg really paid and received, every fee and hook delta included, must itself make
+    /// a price inside the band, on the side that costs the caller: at least `minTick`'s when it sells token0,
+    /// at most `maxTick`'s when it buys it. A better price than the band's is the caller's gain.
+    function _requirePricePaidInBand(bool zeroForOne, uint256 paid, uint256 received, uint256 band) private pure {
+        int24 tick;
+        assembly ("memory-safe") {
+            tick := signextend(2, shr(mul(24, iszero(zeroForOne)), band))
+        }
+        // token1 = token0 * sqrtPrice^2 / 2^192. Both amounts come from int128 deltas and no price reaches
+        // 2^128, so neither step overflows 256 bits.
+        uint256 sqrtPrice = TickMath.getSqrtRatioAtTick(tick);
+        uint256 token1AtBound =
+            Math.mulDiv(Math.mulDiv(zeroForOne ? paid : received, sqrtPrice, 1 << 96), sqrtPrice, 1 << 96);
+        require(zeroForOne ? received >= token1AtBound : paid <= token1AtBound, PriceOutOfBand());
     }
 
     /// @dev A HELD leg paid `paid`: from the parked credit first, then from what is parked in the proxy.
@@ -812,21 +856,31 @@ abstract contract UniswapSwapProxy is
     // V4
     // ---------------------------------------------------------------------------------------------
 
-    /// @dev The PoolId of the hookless pool of the leg word `legWord`: `keccak256(abi.encode(poolKey))`
-    function _v4PoolId(address currency0, address currency1, uint256 legWord) private pure returns (bytes32 id) {
+    /// @dev The PoolId of the pool of the leg word `legWord` with the hook `hooks` (0 for none):
+    /// `keccak256(abi.encode(poolKey))`
+    function _v4PoolId(
+        address currency0,
+        address currency1,
+        uint256 legWord,
+        address hooks
+    )
+        private
+        pure
+        returns (bytes32 id)
+    {
         assembly ("memory-safe") {
             let m := mload(0x40)
             mstore(m, currency0)
             mstore(add(m, 0x20), currency1)
             mstore(add(m, 0x40), and(shr(208, legWord), 0xffffff)) // fee
             mstore(add(m, 0x60), signextend(2, shr(184, legWord))) // tickSpacing
-            mstore(add(m, 0x80), 0)
+            mstore(add(m, 0x80), hooks)
             id := keccak256(m, 0xa0)
         }
     }
 
-    /// @dev `PoolManager.swap` on the leg's hookless pool; returns what the proxy owes (`paid`) and is
-    /// owed (`received`)
+    /// @dev `PoolManager.swap` on the leg's pool; returns what the proxy owes (`paid`) and is owed
+    /// (`received`), as the PoolManager books them: what a hook took or gave is included
     function _v4Swap(Leg memory leg) private returns (uint256 paid, uint256 received) {
         address manager = address(POOL_MANAGER);
         bool zeroForOne = leg.tokenIn < leg.tokenOut;
@@ -837,6 +891,7 @@ abstract contract UniswapSwapProxy is
         if (limit == 0) limit = zeroForOne ? MIN_SQRT_PRICE + 1 : MAX_SQRT_PRICE - 1;
         uint24 fee = leg.fee;
         int24 tickSpacing = leg.tickSpacing;
+        address hooks = leg.hooks;
         assembly ("memory-safe") {
             let m := mload(0x40)
             mstore(m, shl(224, 0xf3cd914c)) // swap((address,address,uint24,int24,address),(bool,int256,uint160),bytes)
@@ -844,7 +899,7 @@ abstract contract UniswapSwapProxy is
             mstore(add(m, 0x24), currency1)
             mstore(add(m, 0x44), fee)
             mstore(add(m, 0x64), signextend(2, tickSpacing))
-            mstore(add(m, 0x84), 0) // hooks
+            mstore(add(m, 0x84), hooks)
             mstore(add(m, 0xa4), zeroForOne)
             // V4: a negative amountSpecified is exact input. `amount` < 2**128, so neither sign wraps.
             switch exactOut
@@ -866,7 +921,8 @@ abstract contract UniswapSwapProxy is
                 inDelta := sar(128, delta)
                 outDelta := signextend(15, delta)
             }
-            // A hookless pool always leaves the proxy owing the input and owed the output
+            // A pool always leaves the proxy owing the input and owed the output, unless its hook took more
+            // than the whole output, or gave back more than the whole input: refused
             if or(sgt(inDelta, 0), slt(outDelta, 0)) {
                 mstore(0, 0x29a70758) // UnexpectedDelta()
                 revert(0x1c, 0x04)

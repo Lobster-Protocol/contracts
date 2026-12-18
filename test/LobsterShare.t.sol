@@ -913,10 +913,11 @@ contract LobsterShareTest is BatchSwapFixture {
         );
     }
 
-    /// @notice The flag's value and ALL, which the off-chain encoders hard-code
+    /// @notice The flags' values and ALL, which the off-chain encoders hard-code
     function test_flagValues() public pure {
         assertEq(uint256(SwapFlags.SHARE), 0x20);
-        assertEq(uint256(SwapFlags.ALL), 0x3f);
+        assertEq(uint256(SwapFlags.HOOKS), 0x40);
+        assertEq(uint256(SwapFlags.ALL), 0x7f);
     }
 
     /// @notice What a HELD leg finds parked must fit in uint128 before any share is applied: the share's
@@ -961,7 +962,8 @@ contract LobsterShareTest is BatchSwapFixture {
         uint256 heldExactOut = SwapFlags.HELD | SwapFlags.EXACT_OUT;
         for (uint256 flags = 0; flags < 256; flags++) {
             bool valid = flags & ~uint256(SwapFlags.ALL) == 0 && flags & heldExactOut != heldExactOut
-                && (flags & SwapFlags.SHARE == 0 || flags & SwapFlags.HELD != 0);
+                && (flags & SwapFlags.SHARE == 0 || flags & SwapFlags.HELD != 0)
+                && (flags & SwapFlags.HOOKS == 0 || flags & SwapFlags.V4 != 0);
             assertEq((SwapFlags.VALID >> flags) & 1 != 0, valid, vm.toString(flags));
         }
     }

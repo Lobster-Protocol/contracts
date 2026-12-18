@@ -231,10 +231,8 @@ contract LobsterBatchSwapTest is BatchSwapFixture {
     }
 
     /// @notice A multi-leg call does not bypass any per-swap check: the call's deadline, each leg's
-    /// own amountOutMinimum and amountInMaximum, and the registry of the exact pool a leg targets,
-    /// which for a V4 leg is always the hookless one: registering a hooked pool's PoolId does not
-    /// make its currencies swappable (the old suite expected HooksNotSupported; a leg cannot encode
-    /// hooks any more).
+    /// own amountOutMinimum and amountInMaximum, and the registry of the exact pool a leg targets, its
+    /// hook included: registering a pool authorizes neither its hooked nor its hookless twin.
     function test_perLegChecksStillApplyInsideCall() public {
         vm.warp(1_750_000_000);
         SwapCalldata.Leg memory validLeg = _v3In(address(token0), address(token1), 1e18, 0);
@@ -259,16 +257,21 @@ contract LobsterBatchSwapTest is BatchSwapFixture {
         vm.expectRevert(IProxyErrors.TooMuchRequested.selector);
         proxy.swap(_data(_batch(validLeg, _v4Out(cleanKey, false, 1e18, 0.5e18))));
 
-        // Only the hooked PoolId registered: the leg targets the hookless pool, which is not
-        ProxyPoolKey memory hooked = cleanKey;
+        // Only the hookless pool registered: a leg on its hooked twin is refused
+        ProxyPoolKey memory hooked = _toProxyKey(_v4CoreKey(address(token0), address(token1)));
         hooked.hooks = ProxyIHooks(makeAddr("someHook"));
+        vm.prank(user);
+        vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
+        proxy.swap(_data(_batch(validLeg, _v4In(hooked, true, 1e18, 0))));
+
+        // Only the hooked twin registered: a leg on the hookless pool is refused
         bytes32 hookedId = proxy.v4Key(hooked);
         bytes32 hooklessId = proxy.v4Key(cleanKey);
         _allow(user, hookedId, SWAP);
         _disallow(user, hooklessId);
         vm.prank(user);
         vm.expectRevert(IProxyErrors.PoolNotAllowed.selector);
-        proxy.swap(_data(_batch(validLeg, _v4In(hooked, true, 1e18, 0))));
+        proxy.swap(_data(_batch(validLeg, _v4In(cleanKey, true, 1e18, 0))));
 
         _assertHoldingsEq(_holdings(), before, "rejected calls");
     }
@@ -418,13 +421,14 @@ contract LobsterBatchSwapTest is BatchSwapFixture {
         assertEq(_v3Price(), priceBefore, "a rejected call moved the pool");
     }
 
-    /// @notice Every flags byte with an unknown bit, with HELD and EXACT_OUT together, or with SHARE without
-    /// HELD, is refused, whatever follows it.
+    /// @notice Every flags byte with an unknown bit, with HELD and EXACT_OUT together, with SHARE without
+    /// HELD, or with HOOKS without V4, is refused, whatever follows it.
     function testFuzz_anyUnknownFlagIsRejected(uint8 flags, bytes calldata fields) public {
         vm.assume(
             flags & ~SwapFlags.ALL != 0
                 || flags & (SwapFlags.HELD | SwapFlags.EXACT_OUT) == (SwapFlags.HELD | SwapFlags.EXACT_OUT)
                 || (flags & SwapFlags.SHARE != 0 && flags & SwapFlags.HELD == 0)
+                || (flags & SwapFlags.HOOKS != 0 && flags & SwapFlags.V4 == 0)
         );
         bytes memory validLeg = SwapCalldata.encodeLeg(_v3In(address(token0), address(token1), 1e18, 0), 0, 1);
         uint256[6] memory before = _holdings();

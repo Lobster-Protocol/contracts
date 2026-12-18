@@ -32,9 +32,9 @@ import {PoolManagerBase} from "./base/PoolManagerBase.sol";
 /// THE CHECKS (deny by default):
 /// - `swap`: every leg's pool must be registered for `msg.sender` with `PERMISSION_SWAP`, and the
 ///   pool's current tick must be inside the caller's price band for it both before and after the
-///   leg. Outputs go to `msg.sender` or stay parked for a later leg of the same call, and whatever is
-///   parked must be spent by its end (`FundsLeftInProxy`): a call's outputs can only end up in the
-///   vault;
+///   leg; on a hooked V4 pool, so must the price the leg really got, fees and hook included. Outputs
+///   go to `msg.sender` or stay parked for a later leg of the same call, and whatever is parked must
+///   be spent by its end (`FundsLeftInProxy`): a call's outputs can only end up in the vault;
 /// - `mint` and `mintWithRecording`: `recipient == msg.sender`, the pool registered with
 ///   `PERMISSION_MINT` and its current tick inside the caller's price band;
 /// - `modifyLiquidityV4` and `modifyLiquidityV4WithRecording`: the caller's own Roles modifier must be
@@ -77,16 +77,29 @@ import {PoolManagerBase} from "./base/PoolManagerBase.sol";
 /// - Register only pools whose tokens run no outside code in their transfers: such a token could
 ///   trade against the vault's other legs from inside its own `swap` call ({UniswapSwapProxy}, KNOWN
 ///   BEHAVIOURS); every leg's bound still applies.
+/// - Register a hooked V4 pool only if its hook can be trusted with the vault's liquidity and swaps there.
+///   It runs outside code in the middle of them: it can block an exit, move its own pool's price and
+///   move it back inside an add, and charge a swap up to what the band allows. It cannot charge liquidity
+///   operations: adding is refused on a pool whose hook could. An upgradeable hook can change after it
+///   was registered. See HOOKS in {UniswapV4LiquidityProxy}.
+/// - A hook sees every vault's swaps as made by this one contract (the PoolManager's `sender`), with
+///   empty hook data, and the executor as `tx.origin`; liquidity operations as made by the vault itself.
+///   So register only hooks that treat every sender alike, need no hook data, ignore `tx.origin`, and
+///   pay nothing to the sender outside the PoolManager's deltas: this contract keeps nothing for a vault,
+///   and has no `receive`. Otherwise other users of this contract share, and can use up, whatever the
+///   hook keeps per sender (limits, penalties, credits).
 /// - LP positions belong to the vault. V3: the recipient, always the vault, owns the position inside
 ///   the pool; `burn`/`collect` are made by the vault directly on the pool. V4: the vault itself is
 ///   the position's owner in the PoolManager, and exits through `modifyLiquidityV4`.
 ///
 /// PRICES. Adding liquidity and swapping are refused outside the vault's price band for the pool (see
 /// {PoolRegistry}): no band, no mint and no swap. A swap leg is checked before and after it runs, and
-/// a swap moves the price one way only, so every part of it executes at a price inside the band. A
-/// vault cannot be made to deposit or trade at a price outside the range its owners chose; within the
-/// band, the caller's own slippage bounds still apply. Removing liquidity and collecting fees ignore
-/// bands, so a vault can always exit.
+/// a swap moves the price one way only, so every part of it executes at a price inside the band. A hook
+/// can charge a swap without moving the price, so on a hooked pool the amounts are checked too. A vault
+/// cannot be made to deposit or trade at a price outside the range its owners chose, except by a hooked
+/// pool's own hook, which can move its pool's price and move it back inside an add, unseen (HOOKS in
+/// {UniswapV4LiquidityProxy}); within the band, the caller's own slippage bounds still apply. Removing liquidity and collecting fees ignore
+/// bands, so a vault can always exit (a hooked pool's own hook is the one thing that can stop it).
 contract LobsterProxy is UniswapV3MintProxy, UniswapSwapProxy, UniswapV4LiquidityProxy {
     constructor(
         address _uniV3Factory,

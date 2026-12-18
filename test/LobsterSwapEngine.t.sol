@@ -7,7 +7,11 @@ import {SwapFlags} from "../src/libraries/SwapFlags.sol";
 import {MintParams, MintCallbackData} from "../src/interfaces/uniswapV3/IUniswapV3MintCallback.sol";
 import {IUniswapV3FactoryMinimal} from "../src/interfaces/uniswapV3/IUniswapV3FactoryMinimal.sol";
 import {IUniswapV3PoolMinimal} from "../src/interfaces/uniswapV3/IUniswapV3PoolMinimal.sol";
-import {PoolKey as ProxyPoolKey, IPoolManagerMinimal} from "../src/interfaces/uniswapV4/IPoolManagerMinimal.sol";
+import {
+    PoolKey as ProxyPoolKey,
+    IHooks as ProxyIHooks,
+    IPoolManagerMinimal
+} from "../src/interfaces/uniswapV4/IPoolManagerMinimal.sol";
 import {TickMath} from "../src/libraries/uniswapV3/TickMath.sol";
 import {PoolAddress} from "../src/libraries/uniswapV3/PoolAddress.sol";
 import {IProxyErrors} from "../src/interfaces/IProxyErrors.sol";
@@ -803,12 +807,20 @@ contract LobsterSwapEngineTest is BatchSwapFixture {
             _header(SafeCast.toUint32(block.timestamp), 2), bytes20(address(token0)), bytes20(address(token1))
         );
 
-        // Rule: no unknown flag bit is set (0x40 and 0x80 are outside SwapFlags.ALL)
-        _assertMalformed(bytes.concat(table, _v3LegBytes(0x40, 0, 1, 1e18, 0)), "unknown flag bit 0x40");
+        // Rule: no unknown flag bit is set (0x80 is outside SwapFlags.ALL)
         _assertMalformed(bytes.concat(table, _v3LegBytes(0x80, 0, 1, 1e18, 0)), "unknown flag bit 0x80");
 
         // Rule: SHARE is only valid with HELD (test/LobsterShare.t.sol covers the other SHARE rules)
         _assertMalformed(bytes.concat(table, _v3LegBytes(SwapFlags.SHARE, 0, 1, 1e18, 0)), "SHARE without HELD");
+
+        // Rule: HOOKS is only valid with V4, alone and over the bytes of a whole hooked leg
+        _assertMalformed(bytes.concat(table, _v3LegBytes(SwapFlags.HOOKS, 0, 1, 1e18, 0)), "HOOKS without V4");
+        ProxyPoolKey memory hooked = cleanKey;
+        hooked.hooks = ProxyIHooks(makeAddr("someHook"));
+        bytes memory hookedLeg = SwapCalldata.encodeLeg(_v4In(hooked, true, 1e18, 0), 0, 1);
+        assertEq(hookedLeg.length, 61, "layout: 9 bytes of pool, 20 of hook, 16 of amount, 16 of bound");
+        hookedLeg[0] = bytes1(SwapFlags.HOOKS);
+        _assertMalformed(bytes.concat(table, hookedLeg), "HOOKS without V4, whole leg");
 
         // Rule: HELD is only valid with exact input (HELD | EXACT_OUT is rejected)
         _assertMalformed(

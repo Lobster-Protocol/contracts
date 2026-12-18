@@ -18,7 +18,9 @@ import {TickMath} from "../libraries/uniswapV3/TickMath.sol";
 ///
 /// KEYS. One `bytes32` key type covers both versions (see {v3Key} and {v4Key}):
 /// - a V3 pool: its address, left-padded with 12 zero bytes: `bytes32(uint256(uint160(pool)))`;
-/// - a V4 pool: its PoolId, `keccak256(abi.encode(poolKey))`, exactly as the PoolManager computes it.
+/// - a V4 pool: its PoolId, `keccak256(abi.encode(poolKey))`, exactly as the PoolManager computes it. It
+///   covers the pool's hook: a hooked pool is a key of its own, and registering it accepts that hook. The
+///   registry sees only the hash, so check `poolKey.hooks` before registering a key.
 /// A V4 key collides with a V3 key only if a keccak output starts with 96 zero bits: infeasible.
 /// So a permission granted on one version's key can never authorize the other version's pool.
 /// Keys are not verified against the factory or the PoolManager, and need not be: a key that is
@@ -28,7 +30,8 @@ import {TickMath} from "../libraries/uniswapV3/TickMath.sol";
 /// it allows adding liquidity (V3 `mint`, V4 `modifyLiquidityV4` with a positive delta) and swapping
 /// (every swap leg, checked before and after it runs). Both are refused when no band
 /// is set or the pool's current tick is outside it, so a vault cannot be made to deposit or trade at
-/// a manipulated price. Removing liquidity and collecting fees ignore bands.
+/// a manipulated price. On a hooked V4 pool, the price a swap leg really got must be inside the band too.
+/// Removing liquidity and collecting fees ignore bands.
 abstract contract PoolRegistry is Guards {
     /// @notice Permission bit: the vault may add liquidity to the pool: `mint` on a V3 key here, and
     /// `modifyLiquidityV4` with a positive delta on a V4 key ({UniswapV4LiquidityProxy}). Removing liquidity and collecting fees never need it.
@@ -167,10 +170,6 @@ abstract contract PoolRegistry is Guards {
         }
         // a set band always has minTick < maxTick, the default (0, 0) does not
         require(minTick < maxTick, PriceBandNotSet());
-    }
-
-    function _hasPermission(address vault, bytes32 key, uint8 permission) internal view returns (bool) {
-        return _entries[vault][key].permissions & permission != 0;
     }
 
     /// @dev Reverts unless `tick` is inside the band

@@ -19,7 +19,9 @@ tokens and fee (plus tick spacing on V4) and nothing else:
 
 - **no recipient**: its output goes to the caller, or with `PARK` stays for a later `HELD` leg of the
   same call, which spends exactly what was parked, or with `SHARE` a share of it;
-- **no hooks**: a V4 leg always targets the hookless pool of its currencies, fee and tick spacing.
+- **a hook only if it names one**: a V4 leg targets the hookless pool of its currencies, fee and tick
+  spacing, or with `HOOKS` the pool with the hook it names, which the vault must have registered as such.
+  Swaps on hooked pools are covered offline, in `test/LobsterV4Hooks.t.sol`.
 
 A call with any V4 leg runs entirely inside one PoolManager unlock, V3 legs included; a V3-only call
 opens none. `ForkBase` builds legs against the live pools (`_v3In`, `_v3Out`, `_v4In`, `_v4Out`,
